@@ -1,6 +1,6 @@
 use core::fmt;
 
-use mailkit_core::LineError;
+use mxkit_core::LineError;
 
 /// The peer broke the protocol. The session is over: every later call fails.
 ///

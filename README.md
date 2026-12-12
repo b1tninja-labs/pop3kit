@@ -22,7 +22,7 @@ assert_eq!(to_send, b"CAPA\r\n");
 
 Password commands are refused without TLS unless you allow them.
 
-The crate is not published. It depends by path on `../mailkit/crates/mailkit-core`, so check out `mailkit` beside it.
+The crate is not published. It depends by path on `../mxkit/crates/mxkit-core`, so check out `mxkit` beside it.
 `PLAN.md` holds the design, `ROADMAP.md` what is built and what is not, `docs/rfc-map.md` the specifications.
 
 Licensed under Apache-2.0.

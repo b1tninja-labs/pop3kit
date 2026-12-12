@@ -33,7 +33,7 @@ mod listing;
 mod response;
 mod server;
 
-pub use mailkit_core::LineError;
+pub use mxkit_core::LineError;
 
 pub use client::{Client, ClientConfig, Event, SendError, State};
 pub use command::{ApopDigest, COMMAND_LIMIT, Command, CommandError, Secret, Verb};

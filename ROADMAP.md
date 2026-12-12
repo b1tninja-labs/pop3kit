@@ -63,7 +63,7 @@ path is in place; the first milestone was built alongside it.
 
 | Status | Obligation | Anchor | Test |
 |---|---|---|---|
-| [open] | `pop3.auth.sasl`: drive AUTH with the mechanisms of `mailkit-sasl`, with the service name `pop` | RFC 5034 §4 | `crates/pop3kit/tests/roadmap_stubs.rs::auth_sasl_mechanisms` |
+| [open] | `pop3.auth.sasl`: drive AUTH with the mechanisms of `mxkit-sasl`, with the service name `pop` | RFC 5034 §4 | `crates/pop3kit/tests/roadmap_stubs.rs::auth_sasl_mechanisms` |
 | [open] | `pop3.auth.apop-digest`: compute and verify the APOP digest from the timestamp and the shared secret (decision D1) | RFC 1939 §7 | `crates/pop3kit/tests/roadmap_stubs.rs::apop_digest` |
 | [open] | `pop3.utf8.saslprep`: prepare UTF-8 user names and passwords before USER, PASS and APOP (decision D2) | RFC 6856 §2.2 | `crates/pop3kit/tests/roadmap_stubs.rs::utf8_saslprep` |
 
@@ -88,7 +88,7 @@ path is in place; the first milestone was built alongside it.
   Recommendation: keep it so; do not write MD5 here. Add a helper only if a first-party crate provides MD5 for another
   reason.
 - **D2. SASLprep.** RFC 6856 §2.2 asks for it (SHOULD for USER and PASS with `UTF8 USER`, MUST for APOP). It is a table
-  driven profile that SASL needs too. Recommendation: put it in `mailkit-sasl` if anywhere, and until then send names
+  driven profile that SASL needs too. Recommendation: put it in `mxkit-sasl` if anywhere, and until then send names
   as given and say so.
 - **D3. TLS driver.** The library is sans-I/O. Recommendation: a second crate, `pop3kit-client`, over `tlskit`, only
   when a consumer exists.

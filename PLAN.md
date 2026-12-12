@@ -11,7 +11,7 @@ third-party stack.
 
 One crate, `pop3kit`: `no_std` + `alloc`, `unsafe` forbidden, no third-party dependency, no I/O. The caller moves
 octets and supplies TLS, digests, timestamps and the decision who may log in. Line framing, dot-stuffing and base64
-come from `mailkit-core`.
+come from `mxkit-core`.
 
 | Module | Holds |
 |---|---|
@@ -31,7 +31,7 @@ come from `mailkit-core`.
   reports the handshake, is fatal. After the handshake the capabilities are dropped. The server does the same for
   commands behind `STLS`. The APOP timestamp is kept, since no second greeting is sent; it crossed the network in
   clear text.
-- **AUTH.** The exchange is opaque base64 lines. Mechanisms belong to `mailkit-sasl`; wiring them is a later row. A
+- **AUTH.** The exchange is opaque base64 lines. Mechanisms belong to `mxkit-sasl`; wiring them is a later row. A
   SASL security layer is not implemented, so a caller must not negotiate one.
 - **Clear text.** Password commands are refused without TLS unless the caller allows them.
 - **Secrets.** Passwords and exchange lines are `Secret`, hidden from `Debug`; the sessions' `Debug` leaves the
@@ -44,7 +44,7 @@ come from `mailkit-core`.
 - POP2, and the obsolete `AUTH` forms of RFC 1734.
 - POP URLs (RFC 2384) and SRV discovery (RFC 6186): the caller chooses the server.
 - Storing a maildrop, locking it, expiry policy.
-- Parsing message contents (`mailkit-message`).
+- Parsing message contents (`mxkit-message`).
 
 ## Ladder
 

@@ -17,7 +17,7 @@ Read from the `primarysource` RFC collection on 2026-12-12 with `rfc_info`, `rfc
 | 6186 | SRV Records for Locating Email Services | Proposed Standard | updates 1939; updated by 8314, 8553 | searched only | out of scope | |
 | 7817 | TLS Server Identity Check for Email Protocols | Proposed Standard | updates 2595 | info only, text not read | a TLS driver's certificate check | M3 |
 | 8997 | Deprecation of TLS 1.1 for Email | Proposed Standard | updates 8314 | info only, text not read | a TLS driver's versions | M3 |
-| 4616 | The PLAIN SASL Mechanism | Proposed Standard | updates 2595; updated by 8996 | 1 verified (wording). Text not read | named as cleartext; built in `mailkit-sasl` | M2 |
+| 4616 | The PLAIN SASL Mechanism | Proposed Standard | updates 2595; updated by 8996 | 1 verified (wording). Text not read | named as cleartext; built in `mxkit-sasl` | M2 |
 
 ## Status of USER/PASS and APOP
 
@@ -36,8 +36,8 @@ Read from the `primarysource` RFC collection on 2026-12-12 with `rfc_info`, `rfc
 |---|---|
 | 1734 (old AUTH), 5721 (experimental UTF-8), 1725 (old POP3) | obsoleted |
 | 2384 (POP URL), 6186 (SRV) | locating a server is the caller's business |
-| 2195 (CRAM-MD5), 4422 (SASL) | mechanisms and framework belong to `mailkit-sasl` |
-| 5322, 6532 | message contents belong to `mailkit-message` |
+| 2195 (CRAM-MD5), 4422 (SASL) | mechanisms and framework belong to `mxkit-sasl` |
+| 5322, 6532 | message contents belong to `mxkit-message` |
 
 ## Not verified
 

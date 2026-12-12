@@ -5,7 +5,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use mailkit_core::base64;
+use mxkit_core::base64;
 
 /// Longest command line, in octets including CRLF (RFC 2449 section 4). It does not bound the response lines
 /// of an `AUTH` exchange.

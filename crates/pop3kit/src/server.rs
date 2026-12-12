@@ -6,9 +6,9 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::mem;
 
-use mailkit_core::LineBuffer;
-use mailkit_core::base64;
-use mailkit_core::dot;
+use mxkit_core::LineBuffer;
+use mxkit_core::base64;
+use mxkit_core::dot;
 
 use crate::command::{ApopDigest, COMMAND_LIMIT, Command, CommandError, Secret, Verb};
 use crate::error::ProtocolError;
