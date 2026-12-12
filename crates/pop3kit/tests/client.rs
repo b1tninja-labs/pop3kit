@@ -1,0 +1,688 @@
+//! The client session against scripted server octets.
+
+use pop3kit::{
+    ApopDigest, Client, ClientConfig, Command, CommandError, Event, Limits, LineError,
+    ProtocolError, ScanListing, Secret, SendError, State, Verb,
+};
+
+fn tls() -> ClientConfig {
+    ClientConfig {
+        tls_active: true,
+        ..ClientConfig::default()
+    }
+}
+
+fn event(client: &mut Client) -> Event {
+    client.poll().unwrap().expect("an event")
+}
+
+fn feed(client: &mut Client, data: &str) -> Event {
+    client.receive(data.as_bytes());
+    event(client)
+}
+
+fn sent(client: &mut Client) -> String {
+    String::from_utf8(client.take_output()).unwrap()
+}
+
+fn greeted(config: ClientConfig) -> Client {
+    let mut client = Client::new(config);
+    feed(
+        &mut client,
+        "+OK POP3 server ready <1896.697170952@dbc.mtview.ca.us>\r\n",
+    );
+    client
+}
+
+fn logged_in(config: ClientConfig) -> Client {
+    let mut client = greeted(config);
+    client
+        .send(Command::Apop {
+            name: "mrose".into(),
+            digest: ApopDigest([0; 16]),
+        })
+        .unwrap();
+    feed(
+        &mut client,
+        "+OK mrose's maildrop has 2 messages (320 octets)\r\n",
+    );
+    client.take_output().clear();
+    client
+}
+
+fn capa(client: &mut Client, lines: &str) {
+    client.send(Command::Capa).unwrap();
+    client.take_output().clear();
+    let event = feed(client, &format!("+OK\r\n{lines}.\r\n"));
+    assert!(matches!(event, Event::Capabilities(_)), "{event:?}");
+}
+
+#[test]
+fn rfc1939_example_session() {
+    let mut client = Client::new(ClientConfig::default());
+    assert_eq!(client.state(), State::Greeting);
+    let greeting = feed(
+        &mut client,
+        "+OK POP3 server ready <1896.697170952@dbc.mtview.ca.us>\r\n",
+    );
+    let Event::Greeting { apop_timestamp, .. } = greeting else {
+        panic!("{greeting:?}");
+    };
+    assert_eq!(
+        apop_timestamp.as_deref(),
+        Some(&b"<1896.697170952@dbc.mtview.ca.us>"[..])
+    );
+    assert_eq!(client.apop_timestamp(), apop_timestamp.as_deref());
+
+    client
+        .send(Command::Apop {
+            name: "mrose".into(),
+            digest: ApopDigest([0xc4; 16]),
+        })
+        .unwrap();
+    assert_eq!(
+        sent(&mut client),
+        format!("APOP mrose {}\r\n", "c4".repeat(16))
+    );
+    assert!(matches!(
+        feed(
+            &mut client,
+            "+OK mrose's maildrop has 2 messages (320 octets)\r\n"
+        ),
+        Event::Authenticated(_)
+    ));
+    assert_eq!(client.state(), State::Transaction);
+
+    client.send(Command::Stat).unwrap();
+    let Event::Stat(stat) = feed(&mut client, "+OK 2 320\r\n") else {
+        panic!("not STAT");
+    };
+    assert_eq!((stat.messages, stat.octets), (2, 320));
+
+    client.send(Command::List(None)).unwrap();
+    assert_eq!(
+        feed(
+            &mut client,
+            "+OK 2 messages (320 octets)\r\n1 120\r\n2 200\r\n.\r\n"
+        ),
+        Event::ScanListings(vec![
+            ScanListing {
+                number: 1,
+                octets: 120
+            },
+            ScanListing {
+                number: 2,
+                octets: 200
+            },
+        ])
+    );
+
+    client.send(Command::List(Some(2))).unwrap();
+    assert!(matches!(
+        feed(&mut client, "+OK 2 200\r\n"),
+        Event::ScanListing(ScanListing { octets: 200, .. })
+    ));
+
+    client.send(Command::List(Some(3))).unwrap();
+    assert!(matches!(
+        feed(
+            &mut client,
+            "-ERR no such message, only 2 messages in maildrop\r\n"
+        ),
+        Event::Refused(Some(Verb::List), _)
+    ));
+
+    client.send(Command::Uidl(None)).unwrap();
+    let Event::UidListings(uids) = feed(
+        &mut client,
+        "+OK\r\n1 whqtswO00WBw418f9t5JxYwZ\r\n2 QhdPYR:00WBw1Ph7x7\r\n.\r\n",
+    ) else {
+        panic!("not UIDL");
+    };
+    assert_eq!(uids[1].uid, "QhdPYR:00WBw1Ph7x7");
+
+    client.send(Command::Uidl(Some(2))).unwrap();
+    assert!(matches!(
+        feed(&mut client, "+OK 2 QhdPYR:00WBw1Ph7x7\r\n"),
+        Event::UidListing(_)
+    ));
+
+    client.send(Command::Dele(1)).unwrap();
+    assert!(matches!(
+        feed(&mut client, "+OK message 1 deleted\r\n"),
+        Event::Ok(Verb::Dele, _)
+    ));
+
+    client.send(Command::Quit).unwrap();
+    assert_eq!(client.state(), State::Update);
+    assert!(matches!(
+        feed(
+            &mut client,
+            "+OK dewey POP3 server signing off (maildrop empty)\r\n"
+        ),
+        Event::Ok(Verb::Quit, _)
+    ));
+    assert_eq!(client.state(), State::Closed);
+    assert_eq!(client.eof(), Ok(()));
+}
+
+/// Collect the message a RETR or TOP returns when `wire` arrives in the pieces `chunks` yields.
+fn message_from<'a>(chunks: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
+    let mut client = logged_in(ClientConfig::default());
+    client.send(Command::Retr(1)).unwrap();
+    let (mut body, mut started, mut ended) = (Vec::new(), false, false);
+    for chunk in chunks {
+        client.receive(chunk);
+        while let Some(event) = client.poll().unwrap() {
+            match event {
+                Event::MessageStart(_) => started = true,
+                Event::MessageData(line) => body.extend_from_slice(&line),
+                Event::MessageEnd => ended = true,
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    assert!(started && ended);
+    body
+}
+
+const WIRE: &[u8] =
+    b"+OK 120 octets\r\nSubject: dots\r\n\r\n..\r\n...two\r\n.x\r\n\r\nend\r\n.\r\n";
+const BODY: &[u8] = b"Subject: dots\r\n\r\n.\r\n..two\r\nx\r\n\r\nend\r\n";
+
+#[test]
+fn retr_is_unstuffed_at_every_split() {
+    for at in 0..=WIRE.len() {
+        let (a, b) = WIRE.split_at(at);
+        assert_eq!(message_from([a, b].into_iter()), BODY, "split at {at}");
+    }
+    assert_eq!(message_from(WIRE.chunks(1)), BODY);
+}
+
+#[test]
+fn retr_streams_one_line_at_a_time() {
+    let mut client = logged_in(ClientConfig::default());
+    client.send(Command::Retr(1)).unwrap();
+    assert!(matches!(
+        feed(&mut client, "+OK\r\n"),
+        Event::MessageStart(_)
+    ));
+    // Each line is handed over as soon as it is complete, long before the end.
+    assert_eq!(
+        feed(&mut client, "first\r\nsec"),
+        Event::MessageData(b"first\r\n".to_vec())
+    );
+    assert_eq!(client.poll(), Ok(None));
+    assert_eq!(client.send(Command::Noop), Err(SendError::Busy));
+    assert_eq!(client.eof(), Err(ProtocolError::Truncated));
+}
+
+#[test]
+fn top_and_data_line_limit() {
+    let config = ClientConfig {
+        limits: Limits {
+            data_line: 16,
+            ..Limits::default()
+        },
+        ..ClientConfig::default()
+    };
+    let mut client = logged_in(config);
+    client
+        .send(Command::Top {
+            message: 1,
+            lines: 10,
+        })
+        .unwrap();
+    assert_eq!(sent(&mut client), "TOP 1 10\r\n");
+    feed(&mut client, "+OK top of message follows\r\n");
+    assert!(matches!(
+        feed(&mut client, "12345678901234\r\n"),
+        Event::MessageData(_)
+    ));
+    client.receive(b"123456789012345\r\n");
+    assert!(matches!(client.poll(), Err(ProtocolError::Line(_))));
+    assert_eq!(client.state(), State::Failed);
+    assert!(client.poll().is_err());
+}
+
+#[test]
+fn listing_count_is_bounded() {
+    let config = ClientConfig {
+        limits: Limits {
+            entries: 2,
+            capabilities: 1,
+            ..Limits::default()
+        },
+        ..ClientConfig::default()
+    };
+    let mut client = logged_in(config);
+    client.send(Command::Uidl(None)).unwrap();
+    client.receive(b"+OK\r\n1 a\r\n2 b\r\n3 c\r\n.\r\n");
+    assert_eq!(client.poll(), Err(ProtocolError::TooMany));
+
+    let mut client = greeted(config);
+    client.send(Command::Capa).unwrap();
+    client.receive(b"+OK\r\nTOP\r\nUIDL\r\n.\r\n");
+    assert_eq!(client.poll(), Err(ProtocolError::TooMany));
+}
+
+#[test]
+fn commands_follow_the_state() {
+    let mut client = Client::new(tls());
+    assert_eq!(client.send(Command::Capa), Err(SendError::Busy));
+    let mut client = greeted(tls());
+    for command in [Command::Stat, Command::Retr(1), Command::Rset] {
+        assert_eq!(client.send(command), Err(SendError::WrongState));
+    }
+    // PASS only immediately after a USER that was accepted.
+    let pass = Command::Pass(Secret::new("secret"));
+    assert_eq!(client.send(pass.clone()), Err(SendError::WrongState));
+    client.send(Command::User("mrose".into())).unwrap();
+    feed(&mut client, "-ERR sorry\r\n");
+    assert_eq!(client.send(pass.clone()), Err(SendError::WrongState));
+    client.send(Command::User("mrose".into())).unwrap();
+    feed(&mut client, "+OK\r\n");
+    client.send(Command::Capa).unwrap();
+    feed(&mut client, "-ERR\r\n");
+    assert_eq!(client.send(pass.clone()), Err(SendError::WrongState));
+    client.send(Command::User("mrose".into())).unwrap();
+    feed(&mut client, "+OK\r\n");
+    client.send(pass.clone()).unwrap();
+    feed(&mut client, "-ERR maildrop already locked\r\n");
+    assert_eq!(client.state(), State::Authorization);
+    assert_eq!(client.send(pass), Err(SendError::WrongState));
+    let mut client = logged_in(tls());
+    assert_eq!(client.send(Command::Stls), Err(SendError::WrongState));
+    assert_eq!(
+        client.send(Command::User("x".into())),
+        Err(SendError::WrongState)
+    );
+}
+
+#[test]
+fn cleartext_passwords_are_refused_by_default() {
+    let mut client = greeted(ClientConfig::default());
+    for command in [
+        Command::User("mrose".into()),
+        Command::Auth {
+            mechanism: "plain".into(),
+            initial: None,
+        },
+        Command::Auth {
+            mechanism: "LOGIN".into(),
+            initial: None,
+        },
+    ] {
+        assert_eq!(client.send(command), Err(SendError::CleartextRefused));
+    }
+    assert_eq!(client.take_output(), b"");
+    let mut client = greeted(ClientConfig {
+        allow_cleartext_auth: true,
+        ..ClientConfig::default()
+    });
+    client.send(Command::User("mrose".into())).unwrap();
+}
+
+#[test]
+fn stls_hands_off_and_forgets_capabilities() {
+    let mut client = greeted(ClientConfig::default());
+    capa(&mut client, "STLS\r\nSASL DIGEST-MD5\r\n");
+    client.send(Command::Stls).unwrap();
+    assert_eq!(sent(&mut client), "STLS\r\n");
+    assert_eq!(
+        feed(&mut client, "+OK Begin TLS negotiation\r\n"),
+        Event::StartTls
+    );
+    assert_eq!(client.state(), State::TlsHandshake);
+    assert_eq!(client.send(Command::Capa), Err(SendError::WrongState));
+    client.tls_established().unwrap();
+    assert!(client.tls_active());
+    assert_eq!(client.capabilities(), None);
+    assert_eq!(client.state(), State::Authorization);
+    assert_eq!(client.send(Command::Stls), Err(SendError::WrongState));
+    client.send(Command::User("mrose".into())).unwrap();
+}
+
+#[test]
+fn clear_text_after_stls_is_fatal() {
+    // In the same packet as the reply.
+    let mut client = greeted(ClientConfig::default());
+    client.send(Command::Stls).unwrap();
+    client.receive(b"+OK\r\n+OK injected\r\n");
+    assert_eq!(client.poll(), Err(ProtocolError::PlaintextAfterStls));
+    assert_eq!(
+        client.tls_established(),
+        Err(ProtocolError::PlaintextAfterStls)
+    );
+    assert_eq!(client.state(), State::Failed);
+
+    // A partial line later, before the handshake is reported.
+    let mut client = greeted(ClientConfig::default());
+    client.send(Command::Stls).unwrap();
+    assert_eq!(feed(&mut client, "+OK\r\n"), Event::StartTls);
+    client.receive(b"+");
+    assert_eq!(
+        client.tls_established(),
+        Err(ProtocolError::PlaintextAfterStls)
+    );
+
+    let mut client = greeted(ClientConfig::default());
+    client.send(Command::Stls).unwrap();
+    assert_eq!(feed(&mut client, "+OK\r\n"), Event::StartTls);
+    client.receive(b"+OK\r\n");
+    assert_eq!(client.poll(), Err(ProtocolError::PlaintextAfterStls));
+}
+
+#[test]
+fn utf8_is_not_followed_by_stls_and_gates_names() {
+    let mut client = greeted(tls());
+    let name = Command::User("jos\u{e9}".into());
+    assert_eq!(
+        client.send(name.clone()),
+        Err(SendError::Command(CommandError::BadCharacter))
+    );
+    capa(&mut client, "UTF8 USER\r\n");
+    client.send(name).unwrap();
+    feed(&mut client, "+OK\r\n");
+
+    let mut client = greeted(ClientConfig::default());
+    client.send(Command::Utf8).unwrap();
+    assert!(matches!(
+        feed(&mut client, "+OK\r\n"),
+        Event::Ok(Verb::Utf8, _)
+    ));
+    assert_eq!(client.send(Command::Stls), Err(SendError::WrongState));
+}
+
+#[test]
+fn lang_listing_and_choice() {
+    let mut client = greeted(tls());
+    client.send(Command::Lang(None)).unwrap();
+    assert_eq!(
+        feed(
+            &mut client,
+            "+OK Language listing follows:\r\nen English\r\nde Deutsch\r\n.\r\n"
+        ),
+        Event::Languages(vec![b"en English".to_vec(), b"de Deutsch".to_vec()])
+    );
+    client.send(Command::Lang(Some("es".into()))).unwrap();
+    assert!(matches!(
+        feed(&mut client, "+OK es Idioma cambiado\r\n"),
+        Event::Ok(Verb::Lang, _)
+    ));
+}
+
+fn auth(mechanism: &str, initial: Option<&str>) -> Command {
+    Command::Auth {
+        mechanism: mechanism.into(),
+        initial: initial.map(Secret::new),
+    }
+}
+
+#[test]
+fn auth_sends_the_initial_response_inline_when_sasl_is_announced() {
+    let mut client = greeted(tls());
+    capa(&mut client, "SASL PLAIN\r\n");
+    client
+        .send(auth("PLAIN", Some("dGVzdAB0ZXN0AHRlc3Q=")))
+        .unwrap();
+    assert_eq!(sent(&mut client), "AUTH PLAIN dGVzdAB0ZXN0AHRlc3Q=\r\n");
+    assert!(matches!(
+        feed(&mut client, "+OK Maildrop locked and ready\r\n"),
+        Event::Authenticated(_)
+    ));
+    assert_eq!(client.state(), State::Transaction);
+}
+
+#[test]
+fn auth_holds_the_initial_response_for_an_empty_challenge() {
+    // No CAPA: RFC 5034 forbids the argument.
+    let mut client = greeted(tls());
+    client.send(auth("PLAIN", Some("dGVzdA=="))).unwrap();
+    assert_eq!(sent(&mut client), "AUTH PLAIN\r\n");
+    client.receive(b"+ \r\n");
+    assert_eq!(client.poll(), Ok(None));
+    assert_eq!(sent(&mut client), "dGVzdA==\r\n");
+    assert!(matches!(
+        feed(&mut client, "+OK\r\n"),
+        Event::Authenticated(_)
+    ));
+
+    // Over 255 octets: the same, although SASL is announced. An empty response is an empty line.
+    for (initial, line) in [
+        ("AAAA".repeat(70), "AAAA".repeat(70)),
+        ("=".into(), String::new()),
+    ] {
+        let mut client = greeted(tls());
+        if initial != "=" {
+            capa(&mut client, "SASL PLAIN\r\n");
+        }
+        client.send(auth("PLAIN", Some(&initial))).unwrap();
+        assert_eq!(sent(&mut client), "AUTH PLAIN\r\n");
+        client.receive(b"+ \r\n");
+        assert_eq!(client.poll(), Ok(None));
+        assert_eq!(sent(&mut client), format!("{line}\r\n"));
+    }
+
+    // Success or a non-empty challenge before the response was sent is a broken server.
+    for answer in ["+OK\r\n", "+ AAAA\r\n"] {
+        let mut client = greeted(tls());
+        client.send(auth("PLAIN", Some("dGVzdA=="))).unwrap();
+        client.receive(answer.as_bytes());
+        assert_eq!(client.poll(), Err(ProtocolError::Unsolicited), "{answer}");
+    }
+}
+
+#[test]
+fn auth_challenges_are_carried_as_base64() {
+    let mut client = greeted(tls());
+    client.send(auth("DIGEST-MD5", None)).unwrap();
+    let Event::Challenge(challenge) = feed(&mut client, "+ cmVhbG0=\r\n") else {
+        panic!("no challenge");
+    };
+    assert_eq!(challenge.expose(), b"cmVhbG0=");
+    assert_eq!(
+        client.auth_response("a\r\nQUIT"),
+        Err(SendError::Command(CommandError::BadCharacter))
+    );
+    client.take_output().clear();
+    client.auth_response("Y2hhcnNldA==").unwrap();
+    assert_eq!(sent(&mut client), "Y2hhcnNldA==\r\n");
+    assert_eq!(client.auth_response(""), Err(SendError::WrongState));
+    let Event::Challenge(_) = feed(&mut client, "+ \r\n") else {
+        panic!("no challenge");
+    };
+    client.auth_cancel().unwrap();
+    assert_eq!(sent(&mut client), "*\r\n");
+    assert!(matches!(
+        feed(&mut client, "-ERR cancelled\r\n"),
+        Event::Refused(Some(Verb::Auth), _)
+    ));
+    assert_eq!(client.state(), State::Authorization);
+}
+
+#[test]
+fn auth_cancels_a_challenge_that_is_not_base64() {
+    let mut client = greeted(tls());
+    client.send(auth("X", None)).unwrap();
+    client.take_output().clear();
+    assert_eq!(feed(&mut client, "+ !!!!\r\n"), Event::BadChallenge);
+    assert_eq!(sent(&mut client), "*\r\n");
+    client.receive(b"+OK\r\n");
+    assert_eq!(client.poll(), Err(ProtocolError::Unsolicited));
+}
+
+#[test]
+fn auth_rounds_and_lines_are_bounded() {
+    let config = ClientConfig {
+        limits: Limits {
+            auth_rounds: 2,
+            auth_line: 600,
+            ..Limits::default()
+        },
+        ..tls()
+    };
+    let mut client = greeted(config);
+    client.send(auth("X", None)).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(feed(&mut client, "+ \r\n"), Event::Challenge(_)));
+        client.auth_response("").unwrap();
+    }
+    client.receive(b"+ \r\n");
+    assert_eq!(client.poll(), Err(ProtocolError::TooMany));
+
+    // A challenge may be longer than a status line, up to the caller's limit.
+    let mut client = greeted(config);
+    client.send(auth("X", None)).unwrap();
+    let long = "AAAA".repeat(140);
+    assert!(matches!(
+        feed(&mut client, &format!("+ {long}\r\n")),
+        Event::Challenge(_)
+    ));
+    assert_eq!(
+        client.auth_response(&"AAAA".repeat(150)),
+        Err(SendError::Command(CommandError::TooLong))
+    );
+    let mut client = greeted(config);
+    client.send(auth("X", None)).unwrap();
+    client.receive(format!("+ {}\r\n", "AAAA".repeat(150)).as_bytes());
+    assert!(matches!(client.poll(), Err(ProtocolError::Line(_))));
+}
+
+#[test]
+fn hostile_replies_are_errors() {
+    let cases: [(Command, &str, ProtocolError); 7] = [
+        (Command::Noop, "HELLO\r\n", ProtocolError::BadReply),
+        (Command::Stat, "+OK many\r\n", ProtocolError::BadListing),
+        (
+            Command::List(Some(2)),
+            "+OK 1 5\r\n",
+            ProtocolError::Mismatch,
+        ),
+        (
+            Command::Uidl(Some(2)),
+            "+OK 1 a\r\n",
+            ProtocolError::Mismatch,
+        ),
+        (
+            Command::List(None),
+            "+OK\r\nx\r\n.\r\n",
+            ProtocolError::BadListing,
+        ),
+        (
+            Command::Capa,
+            "+OK\r\nA.B\r\n.\r\n",
+            ProtocolError::BadCapability,
+        ),
+        (
+            Command::Noop,
+            "+OK\nQUIT\r\n",
+            ProtocolError::Line(LineError::BareLf),
+        ),
+    ];
+    for (command, wire, error) in cases {
+        let mut client = logged_in(ClientConfig::default());
+        client.send(command).unwrap();
+        client.receive(wire.as_bytes());
+        assert_eq!(client.poll(), Err(error), "{wire:?}");
+        assert_eq!(client.send(Command::Noop), Err(SendError::WrongState));
+    }
+}
+
+#[test]
+fn unsolicited_and_oversize_lines_are_errors() {
+    let mut client = logged_in(ClientConfig::default());
+    client.receive(b"+OK surprise\r\n");
+    assert_eq!(client.send(Command::Noop), Err(SendError::Busy));
+    assert_eq!(client.poll(), Err(ProtocolError::Unsolicited));
+
+    // A second reply behind the first is not taken for the next command's.
+    let mut client = logged_in(ClientConfig::default());
+    client.send(Command::Noop).unwrap();
+    assert!(matches!(feed(&mut client, "+OK\r\n+OK\r\n"), Event::Ok(..)));
+    assert_eq!(client.send(Command::Noop), Err(SendError::Busy));
+    assert_eq!(client.poll(), Err(ProtocolError::Unsolicited));
+
+    let mut client = Client::new(ClientConfig::default());
+    client.receive(&[b'+'; 600]);
+    assert!(matches!(client.poll(), Err(ProtocolError::Line(_))));
+
+    let mut client = Client::new(ClientConfig::default());
+    assert!(matches!(
+        feed(&mut client, "-ERR go away\r\n"),
+        Event::Refused(None, _)
+    ));
+    assert_eq!(client.state(), State::Closed);
+}
+
+#[test]
+fn debug_of_the_client_shows_no_secret() {
+    let mut client = greeted(tls());
+    client.send(Command::User("mrose".into())).unwrap();
+    feed(&mut client, "+OK\r\n");
+    client.send(Command::Pass(Secret::new("tanstaaf"))).unwrap();
+    let shown = format!("{client:?}");
+    assert!(!shown.contains("tanstaaf"), "{shown}");
+    assert!(!shown.contains("116, 97, 110"), "{shown}");
+}
+
+/// A small deterministic generator for the garbage sweep.
+struct XorShift(u64);
+
+impl XorShift {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+}
+
+#[test]
+fn garbage_never_panics() {
+    let words: [&[u8]; 16] = [
+        b"+OK", b"-ERR", b"+ ", b" ", b"1", b"2", b"\r\n", b"\r", b"\n", b".", b".\r\n", b"[SYS]",
+        b"AAAA", b"=", b"<a@b>", b"\0\xff",
+    ];
+    let commands = [
+        Command::Noop,
+        Command::Stat,
+        Command::List(None),
+        Command::List(Some(1)),
+        Command::Uidl(None),
+        Command::Retr(1),
+        Command::Capa,
+        Command::Quit,
+        Command::Stls,
+        auth("X", Some("AAAA")),
+    ];
+    let mut rng = XorShift(0x9e37_79b9_7f4a_7c15);
+    for round in 0..4000 {
+        let mut client = Client::new(ClientConfig::default());
+        if round % 4 != 0 {
+            client.receive(b"+OK\r\n");
+        }
+        if round % 4 == 1 {
+            let _ = client.poll();
+            let _ = client.send(Command::Apop {
+                name: "a".into(),
+                digest: ApopDigest([0; 16]),
+            });
+            client.receive(b"+OK\r\n");
+        }
+        for _ in 0..60 {
+            let pick = rng.next();
+            let word = words[usize::try_from(pick % words.len() as u64).unwrap()];
+            client.receive(word);
+            if pick & 0x100 != 0 {
+                while let Ok(Some(_)) = client.poll() {}
+                let command = usize::try_from((pick >> 16) % commands.len() as u64).unwrap();
+                let _ = client.send(commands[command].clone());
+                let _ = client.auth_response("AAAA");
+                let _ = client.tls_established();
+            }
+        }
+        while let Ok(Some(_)) = client.poll() {}
+        let _ = client.eof();
+    }
+}

@@ -1,0 +1,96 @@
+# pop3kit roadmap: the obligation matrix and the open decisions
+
+Written 2026-12-12. Rows are `Status | Obligation | Anchor | Test`, the grammar `projecthub sync` reads for Rust
+projects; the row id leads the Obligation cell and the milestone is its heading. `PLAN.md` holds scope and design,
+`docs/rfc-map.md` the RFC spine, `docs/sources.md` what was read.
+
+- `[open]` not built; the named test is an `#[ignore]` stub, never deleted, moved to the owning module's tests when the
+  row is built.
+- `[ok]` the named test exists and passes.
+
+| Milestone | Ends with |
+|---|---|
+| M1 | the codec, the client session and an in-memory server peer |
+| M2 | authentication helpers: SASL mechanisms, APOP, UTF-8 name preparation |
+| M3 | pipelining, a streaming server, an I/O driver with TLS |
+| M4 | a run against a real server |
+
+## Order across the mail family
+
+The first use case is hosting an SMTP server (the owner, 2026-12-12). Further rows here start after the `smtpkit` server
+path is in place; the first milestone was built alongside it.
+
+## M1: codec and sessions
+
+| Status | Obligation | Anchor | Test |
+|---|---|---|---|
+| [ok] | `plan.matrix`: every row names a test that exists, open rows are `#[ignore]` stubs and done rows are not | AGENTS.md invariant 1 | `crates/pop3kit/tests/roadmap_rows.rs::every_row_names_a_test_in_the_matching_state` |
+| [ok] | `pop3.command.codec`: every command is parsed and written, keywords without regard to case, one SP between arguments | RFC 1939 §3; RFC 1939 §5; RFC 1939 §7 | `crates/pop3kit/tests/codec.rs::every_command_round_trips` |
+| [ok] | `pop3.command.limit`: a command line of 255 octets including CRLF is accepted and a longer one is neither parsed nor written | RFC 2449 §4 | `crates/pop3kit/tests/codec.rs::command_line_limit_is_255_octets` |
+| [ok] | `pop3.command.syntax`: an unknown keyword, a wrong argument or a forbidden octet is refused | RFC 1939 §3; RFC 1939 §7 | `crates/pop3kit/tests/codec.rs::malformed_commands_are_refused` |
+| [ok] | `pop3.command.injection`: a caller value holding CR, LF or NUL is refused before anything is written | AGENTS.md invariant 5 | `crates/pop3kit/tests/codec.rs::injection_in_caller_values_is_refused` |
+| [ok] | `pop3.command.secret`: passwords, initial responses and APOP digests do not appear in `Debug` | AGENTS.md invariant 7 | `crates/pop3kit/tests/codec.rs::secrets_are_not_shown_by_debug` |
+| [ok] | `pop3.reply.status`: only upper-case `+OK` and `-ERR` are status indicators, with or without following text | RFC 1939 §3; RFC 1957 | `crates/pop3kit/tests/codec.rs::status_lines_round_trip` |
+| [ok] | `pop3.reply.limit`: a status line is at most 512 octets including CRLF, read and written | RFC 2449 §4 | `crates/pop3kit/tests/codec.rs::status_line_limit_is_512_octets` |
+| [ok] | `pop3.reply.codes`: a bracketed response code is hierarchical and case-insensitive, and unknown detail is ignored | RFC 2449 §8; RFC 3206 §4 | `crates/pop3kit/tests/codec.rs::response_codes_are_hierarchical_and_case_insensitive` |
+| [ok] | `pop3.listing.codec`: drop, scan and unique-id listings have the required form, a unique-id being 1 to 70 printable octets | RFC 1939 §5; RFC 1939 §7 | `crates/pop3kit/tests/codec.rs::listings_parse_strictly` |
+| [ok] | `pop3.capa.codec`: capability lines are typed: SASL mechanisms, EXPIRE, LOGIN-DELAY and UTF8 USER | RFC 2449 §5; RFC 2449 §6; RFC 6856 §2.2 | `crates/pop3kit/tests/codec.rs::capabilities_are_typed` |
+| [ok] | `pop3.client.session`: greeting, login, transaction commands and QUIT through the update state, with typed results | RFC 1939 §4 to §7 | `crates/pop3kit/tests/client.rs::rfc1939_example_session` |
+| [ok] | `pop3.client.state`: a command not permitted in the state is refused, and PASS only follows an accepted USER | RFC 1939 §7 | `crates/pop3kit/tests/client.rs::commands_follow_the_state` |
+| [ok] | `pop3.multiline.unstuff`: a multi-line answer is byte-unstuffed and ends at the dot line, however the octets are split | RFC 1939 §3 | `crates/pop3kit/tests/client.rs::retr_is_unstuffed_at_every_split` |
+| [ok] | `pop3.multiline.stream`: RETR and TOP hand each line to the caller as it completes, and an ended stream inside one is an error | RFC 1939 §5 | `crates/pop3kit/tests/client.rs::retr_streams_one_line_at_a_time` |
+| [ok] | `pop3.multiline.limit`: message lines and listing counts are bounded by the caller's limits | AGENTS.md invariant 4 | `crates/pop3kit/tests/client.rs::listing_count_is_bounded` |
+| [ok] | `pop3.client.hostile`: a malformed, mismatched or ill-terminated answer ends the session | RFC 1939 §3 | `crates/pop3kit/tests/client.rs::hostile_replies_are_errors` |
+| [ok] | `pop3.client.unsolicited`: octets nobody asked for are never taken as the answer to a later command | AGENTS.md invariant 4 | `crates/pop3kit/tests/client.rs::unsolicited_and_oversize_lines_are_errors` |
+| [ok] | `pop3.tls.cleartext`: USER, PASS, AUTH PLAIN and AUTH LOGIN are refused without TLS unless the caller allows it | RFC 2595 §2.3; RFC 5034 §4 | `crates/pop3kit/tests/client.rs::cleartext_passwords_are_refused_by_default` |
+| [ok] | `pop3.tls.stls`: after STLS succeeds the capabilities are forgotten and STLS cannot be repeated | RFC 2595 §4 | `crates/pop3kit/tests/client.rs::stls_hands_off_and_forgets_capabilities` |
+| [ok] | `pop3.tls.injection`: clear text behind the STLS reply ends the session and is never read as protected | RFC 2595 §4; AGENTS.md invariant 6 | `crates/pop3kit/tests/client.rs::clear_text_after_stls_is_fatal` |
+| [ok] | `pop3.auth.initial`: the AUTH initial response is inline only when SASL is announced and the line fits, else sent after an empty challenge | RFC 5034 §3; RFC 5034 §4 | `crates/pop3kit/tests/client.rs::auth_holds_the_initial_response_for_an_empty_challenge` |
+| [ok] | `pop3.auth.exchange`: challenges and responses are carried as opaque base64, and the client can cancel with an asterisk | RFC 5034 §4 | `crates/pop3kit/tests/client.rs::auth_challenges_are_carried_as_base64` |
+| [ok] | `pop3.auth.badbase64`: a challenge that is not strict base64 cancels the exchange | RFC 5034 §4 | `crates/pop3kit/tests/client.rs::auth_cancels_a_challenge_that_is_not_base64` |
+| [ok] | `pop3.auth.bounds`: challenge rounds and exchange line length are bounded by the caller | RFC 5034 §4 | `crates/pop3kit/tests/client.rs::auth_rounds_and_lines_are_bounded` |
+| [ok] | `pop3.utf8.client`: non-ASCII names need the announced UTF8 USER, and STLS is not sent after UTF8 | RFC 6856 §2.1; RFC 6856 §2.2 | `crates/pop3kit/tests/client.rs::utf8_is_not_followed_by_stls_and_gates_names` |
+| [ok] | `pop3.utf8.lang`: LANG without a range is read as a listing and with one as a single line | RFC 6856 §3.2 | `crates/pop3kit/tests/client.rs::lang_listing_and_choice` |
+| [ok] | `pop3.server.transaction`: the server peer answers STAT, LIST, UIDL, RETR and TOP, byte-stuffed | RFC 1939 §5; RFC 1939 §7 | `crates/pop3kit/tests/server.rs::transaction_commands` |
+| [ok] | `pop3.server.update`: only QUIT from the transaction state removes messages, and only those marked | RFC 1939 §6 | `crates/pop3kit/tests/server.rs::quit_removes_only_what_was_marked` |
+| [ok] | `pop3.server.state`: an unknown, malformed or ill-timed command is answered -ERR | RFC 1939 §3 | `crates/pop3kit/tests/server.rs::state_and_syntax_errors_are_answered` |
+| [ok] | `pop3.server.bounds`: refused commands, refused logins and line length are bounded | AGENTS.md invariant 4 | `crates/pop3kit/tests/server.rs::refused_commands_are_bounded` |
+| [ok] | `pop3.server.stls`: commands pipelined behind STLS are never executed | RFC 2595 §4 | `crates/pop3kit/tests/server.rs::stls_refuses_pipelined_clear_text` |
+| [ok] | `pop3.server.auth`: the server peer runs an AUTH exchange, honours the cancel line and refuses bad base64 and a second AUTH | RFC 5034 §4 | `crates/pop3kit/tests/server.rs::auth_exchange_and_its_failures` |
+| [ok] | `pop3.peers`: the client and the server peer complete STLS, AUTH, RETR and QUIT octet by octet | RFC 1939; RFC 2595 §4; RFC 5034 §4 | `crates/pop3kit/tests/server.rs::client_and_server_agree` |
+
+## M2: authentication
+
+| Status | Obligation | Anchor | Test |
+|---|---|---|---|
+| [open] | `pop3.auth.sasl`: drive AUTH with the mechanisms of `mailkit-sasl`, with the service name `pop` | RFC 5034 §4 | `crates/pop3kit/tests/roadmap_stubs.rs::auth_sasl_mechanisms` |
+| [open] | `pop3.auth.apop-digest`: compute and verify the APOP digest from the timestamp and the shared secret (decision D1) | RFC 1939 §7 | `crates/pop3kit/tests/roadmap_stubs.rs::apop_digest` |
+| [open] | `pop3.utf8.saslprep`: prepare UTF-8 user names and passwords before USER, PASS and APOP (decision D2) | RFC 6856 §2.2 | `crates/pop3kit/tests/roadmap_stubs.rs::utf8_saslprep` |
+
+## M3: pipelining, streaming and transport
+
+| Status | Obligation | Anchor | Test |
+|---|---|---|---|
+| [open] | `pop3.client.pipelining`: several commands outstanding when PIPELINING is announced, answers matched in order | RFC 2449 §6.6 | `crates/pop3kit/tests/roadmap_stubs.rs::client_pipelining` |
+| [open] | `pop3.server.stream`: the server peer sends a message from a caller's source line by line instead of from memory | RFC 1939 §3 | `crates/pop3kit/tests/roadmap_stubs.rs::server_streams_a_message` |
+| [open] | `pop3.utf8.lang-server`: the server peer answers LANG | RFC 6856 §3 | `crates/pop3kit/tests/roadmap_stubs.rs::server_lang` |
+| [open] | `pop3.tls.driver`: an I/O driver runs Implicit TLS and STLS and checks the server identity (decision D3) | RFC 8314 §3.1; RFC 7817 (text not read) | `crates/pop3kit/tests/roadmap_stubs.rs::tls_driver` |
+
+## M4: interoperation
+
+| Status | Obligation | Anchor | Test |
+|---|---|---|---|
+| [open] | `pop3.interop.server`: an opted-in test against a locally run POP3 server, with its version recorded | RFC 1939 | `crates/pop3kit/tests/roadmap_stubs.rs::interop_with_a_real_server` |
+
+## Open owner decisions
+
+- **D1. APOP digest.** APOP needs MD5 and no dependency is allowed. Today the caller supplies the 16 octets.
+  Recommendation: keep it so; do not write MD5 here. Add a helper only if a first-party crate provides MD5 for another
+  reason.
+- **D2. SASLprep.** RFC 6856 §2.2 asks for it (SHOULD for USER and PASS with `UTF8 USER`, MUST for APOP). It is a table
+  driven profile that SASL needs too. Recommendation: put it in `mailkit-sasl` if anywhere, and until then send names
+  as given and say so.
+- **D3. TLS driver.** The library is sans-I/O. Recommendation: a second crate, `pop3kit-client`, over `tlskit`, only
+  when a consumer exists.
+- **D4. Cleartext default.** The client and server refuse password commands without TLS unless told otherwise, which
+  is stricter than RFC 1939 and matches RFC 2595 §2.3 and RFC 5034 §4. Recommendation: keep.

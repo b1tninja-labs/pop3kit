@@ -1,0 +1,46 @@
+# RFC spine
+
+Read from the `primarysource` RFC collection on 2026-12-12 with `rfc_info`, `rfc_read`, `rfc_grep` and `rfc_errata`.
+
+## Spine
+
+| RFC | Title | Status | Obsoletes / updated by | Errata checked (which matter) | What we take from it | Milestone |
+|---|---|---|---|---|---|---|
+| 1939 | Post Office Protocol - Version 3 (STD 53) | Internet Standard | obsoletes 1725; updated by 1957, 2449, 6186, 8314 | 4 on file: 529 verified (§7, a unique-id is not reused while the maildrop exists; a server's duty, ours takes ids from the caller); 8627 verified (wording); 1088 held; 4852 rejected. §1 to §2 not read | commands, replies, states, byte-stuffing, listings, APOP, USER and PASS | M1 |
+| 2449 | POP3 Extension Mechanism | Proposed Standard | updates 1939; updated by 5034 | none. §3 to §8, §10 read | CAPA, initial capabilities, 255 and 512 octet limits, response codes IN-USE and LOGIN-DELAY, PIPELINING | M1, M3 |
+| 5034 | POP3 SASL Authentication Mechanism | Proposed Standard | obsoletes 1734; updates 2449 §6.3 | none. §1 to §8 read | AUTH, the `+ ` continuation, `=` and cancel, strict base64, no success data, service name `pop` | M1, M2 |
+| 2595 | Using TLS with IMAP, POP3 and ACAP | Proposed Standard | updated by 4616, 7817, 8314 | 0 verified, 2 held (§2.4 wildcards, a typo). §2, §4 read; §9 searched only | STLS, discarding capabilities, refusing clear-text login | M1 |
+| 8314 | Cleartext Considered Obsolete | Proposed Standard | updates 1939, 2595 and others; updated by 8997 | 1 reported (§7.3, SMTP port history; does not matter). §3, §4.1, §4.2 read | Implicit TLS for POP on port 995; cleartext being retired | M1, M3 |
+| 3206 | The SYS and AUTH POP Response Codes | Proposed Standard | none | none. §1 to §8 read | SYS/TEMP, SYS/PERM, AUTH, AUTH-RESP-CODE | M1 |
+| 6856 | POP3 Support for UTF-8 | Proposed Standard | obsoletes 5721 | none. §1 to §7 read | UTF8 and LANG commands and capabilities, the UTF8 response code, no STLS after UTF8, SASLprep | M1, M2 |
+| 1957 | Some Observations on Implementations of POP3 | Informational | updates 1939 | none. Read | a status indicator may have no space after it | M1 |
+| 6186 | SRV Records for Locating Email Services | Proposed Standard | updates 1939; updated by 8314, 8553 | searched only | out of scope | |
+| 7817 | TLS Server Identity Check for Email Protocols | Proposed Standard | updates 2595 | info only, text not read | a TLS driver's certificate check | M3 |
+| 8997 | Deprecation of TLS 1.1 for Email | Proposed Standard | updates 8314 | info only, text not read | a TLS driver's versions | M3 |
+| 4616 | The PLAIN SASL Mechanism | Proposed Standard | updates 2595; updated by 8996 | 1 verified (wording). Text not read | named as cleartext; built in `mailkit-sasl` | M2 |
+
+## Status of USER/PASS and APOP
+
+- **USER and PASS** are optional commands of the current Internet Standard (RFC 1939 §7) and have a capability
+  (RFC 2449 §6.2). No document read removes them. They send the password as it is, so RFC 2595 §2.3 and RFC 8314
+  require or urge TLS around them.
+- **APOP** is also an optional command of RFC 1939 §7, announced by the greeting timestamp and deliberately without a
+  capability (RFC 2449 §6). No document found here obsoletes it. It rests on MD5; RFC 6151 updates MD5's security
+  considerations (info only, text not read). We carry it and do not compute it.
+- **AUTH** (RFC 5034) is the extensible path, and it requires implementations to support PLAIN over TLS. That is a
+  requirement on a whole implementation that pop3kit does not yet meet on its own (row `pop3.auth.sasl`).
+
+## Out of scope
+
+| RFC | Why |
+|---|---|
+| 1734 (old AUTH), 5721 (experimental UTF-8), 1725 (old POP3) | obsoleted |
+| 2384 (POP URL), 6186 (SRV) | locating a server is the caller's business |
+| 2195 (CRAM-MD5), 4422 (SASL) | mechanisms and framework belong to `mailkit-sasl` |
+| 5322, 6532 | message contents belong to `mailkit-message` |
+
+## Not verified
+
+The IANA POP3 capability and response-code registries are not imported in `primarysource`, so capabilities or codes
+registered by RFCs not listed here may have been missed. `AUTH`'s mechanism name syntax (RFC 4422) was not read; the
+codec accepts any printable word.

@@ -1,0 +1,645 @@
+//! The client session.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
+use core::mem;
+
+use mailkit_core::LineBuffer;
+use mailkit_core::base64;
+use mailkit_core::dot::{self, DotLine};
+
+use crate::command::{COMMAND_LIMIT, Command, CommandError, Secret, Verb};
+use crate::error::ProtocolError;
+use crate::limits::Limits;
+use crate::listing::{Capabilities, Capability, ScanListing, Stat, UidListing};
+use crate::response::{Continuation, REPLY_LIMIT, Reply, ReplyError, apop_timestamp};
+
+/// Where the session is (RFC 1939 section 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    /// The greeting has not arrived.
+    Greeting,
+    /// Not yet authenticated.
+    Authorization,
+    /// `STLS` was accepted; the caller is performing the TLS handshake.
+    TlsHandshake,
+    /// Authenticated.
+    Transaction,
+    /// `QUIT` was sent in the transaction state and its reply is awaited.
+    Update,
+    /// `QUIT` was answered, the greeting was negative, or the stream ended.
+    Closed,
+    /// The peer broke the protocol.
+    Failed,
+}
+
+/// How a [`Client`] is set up.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClientConfig {
+    /// TLS already protects the connection (Implicit TLS, RFC 8314 section 3.1).
+    pub tls_active: bool,
+    /// Permit `USER`, `PASS`, `AUTH PLAIN` and `AUTH LOGIN` without TLS. Off by default (RFC 2595 section 2.3).
+    pub allow_cleartext_auth: bool,
+    /// Bounds on what the server may send.
+    pub limits: Limits,
+}
+
+/// What [`Client::poll`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// The positive greeting.
+    Greeting {
+        /// The line.
+        reply: Reply,
+        /// The `APOP` timestamp, when the greeting holds one.
+        apop_timestamp: Option<Vec<u8>>,
+    },
+    /// `+OK` to a command with no data: `USER`, `DELE`, `NOOP`, `RSET`, `QUIT`, `UTF8`, `LANG range`.
+    Ok(Verb, Reply),
+    /// `-ERR`, to a command or, with no verb, as the greeting.
+    Refused(Option<Verb>, Reply),
+    /// `PASS`, `APOP` or `AUTH` succeeded: the transaction state.
+    Authenticated(Reply),
+    /// The answer to `STAT`.
+    Stat(Stat),
+    /// The answer to `LIST msg`.
+    ScanListing(ScanListing),
+    /// The answer to `LIST`.
+    ScanListings(Vec<ScanListing>),
+    /// The answer to `UIDL msg`.
+    UidListing(UidListing),
+    /// The answer to `UIDL`.
+    UidListings(Vec<UidListing>),
+    /// The answer to `CAPA`.
+    Capabilities(Capabilities),
+    /// The answer to `LANG` without a range: one line per language, without CRLF.
+    Languages(Vec<Vec<u8>>),
+    /// `RETR` or `TOP` was accepted; the message follows.
+    MessageStart(Reply),
+    /// One line of the message, unstuffed, with its CRLF. Concatenated they are the message.
+    MessageData(Vec<u8>),
+    /// The message is complete.
+    MessageEnd,
+    /// An `AUTH` challenge, still base64. Answer with [`Client::auth_response`] or [`Client::auth_cancel`].
+    Challenge(Secret),
+    /// The server's challenge was not base64. The exchange has been cancelled; its `-ERR` follows.
+    BadChallenge,
+    /// `STLS` was accepted. Perform the handshake, then call [`Client::tls_established`].
+    StartTls,
+}
+
+/// Why a command was not queued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendError {
+    /// The command cannot be written.
+    Command(CommandError),
+    /// The command is not permitted now.
+    WrongState,
+    /// An answer is outstanding, or received octets have not been polled.
+    Busy,
+    /// A password would cross the network in clear text.
+    CleartextRefused,
+}
+
+impl fmt::Display for SendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Command(e) => e.fmt(f),
+            Self::WrongState => f.write_str("command not permitted in this state"),
+            Self::Busy => f.write_str("a response is outstanding"),
+            Self::CleartextRefused => f.write_str("refusing to send a password without TLS"),
+        }
+    }
+}
+
+impl core::error::Error for SendError {}
+
+impl From<CommandError> for SendError {
+    fn from(e: CommandError) -> Self {
+        Self::Command(e)
+    }
+}
+
+/// A multi-line response being collected.
+enum Block {
+    Scan(Vec<ScanListing>),
+    Uid(Vec<UidListing>),
+    Capa(Vec<Capability>),
+    Lang(Vec<Vec<u8>>),
+    Message,
+}
+
+struct Auth {
+    /// An initial response held back until the server's empty challenge.
+    deferred: Option<Secret>,
+    rounds: usize,
+    /// A challenge was delivered and the caller has not answered it.
+    awaiting_caller: bool,
+    cancelled: bool,
+}
+
+/// What the next line from the server answers.
+enum Pending {
+    Idle,
+    Greeting,
+    /// A command; the number is the message asked about, and for `LANG` marks that a range was given.
+    Status(Verb, Option<u32>),
+    Block(Block),
+    Auth(Auth),
+}
+
+/// A POP3 client session without I/O. One command is outstanding at a time.
+pub struct Client {
+    config: ClientConfig,
+    input: LineBuffer,
+    output: Vec<u8>,
+    state: State,
+    pending: Pending,
+    failed: Option<ProtocolError>,
+    capabilities: Option<Capabilities>,
+    timestamp: Option<Vec<u8>>,
+    user_accepted: bool,
+    utf8: bool,
+}
+
+impl fmt::Debug for Client {
+    /// The buffers may hold a password, so they are left out.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client")
+            .field("state", &self.state)
+            .field("failed", &self.failed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Client {
+    /// A session awaiting the greeting.
+    #[must_use]
+    pub fn new(config: ClientConfig) -> Self {
+        Self {
+            config,
+            input: LineBuffer::new(),
+            output: Vec::new(),
+            state: State::Greeting,
+            pending: Pending::Greeting,
+            failed: None,
+            capabilities: None,
+            timestamp: None,
+            user_accepted: false,
+            utf8: false,
+        }
+    }
+
+    /// Where the session is.
+    #[must_use]
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    /// Whether TLS protects the connection.
+    #[must_use]
+    pub fn tls_active(&self) -> bool {
+        self.config.tls_active
+    }
+
+    /// The last `CAPA` answer. Forgotten when TLS starts (RFC 2595 section 4).
+    #[must_use]
+    pub fn capabilities(&self) -> Option<&Capabilities> {
+        self.capabilities.as_ref()
+    }
+
+    /// The `APOP` timestamp of the greeting.
+    #[must_use]
+    pub fn apop_timestamp(&self) -> Option<&[u8]> {
+        self.timestamp.as_deref()
+    }
+
+    /// Give the session octets from the transport.
+    pub fn receive(&mut self, data: &[u8]) {
+        if self.failed.is_none() {
+            self.input.push(data);
+        }
+    }
+
+    /// The octets to send, which may hold a password.
+    #[must_use]
+    pub fn take_output(&mut self) -> Vec<u8> {
+        mem::take(&mut self.output)
+    }
+
+    /// The next event, or `Ok(None)` when more octets or a command are needed.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtocolError`], permanently.
+    pub fn poll(&mut self) -> Result<Option<Event>, ProtocolError> {
+        if let Some(e) = self.failed {
+            return Err(e);
+        }
+        self.step().map_err(|e| self.fail(e))
+    }
+
+    /// The transport reported the end of the stream. Without an answered `QUIT` the server keeps the messages
+    /// marked deleted (RFC 1939 section 6).
+    ///
+    /// # Errors
+    ///
+    /// [`ProtocolError::Truncated`] when a response was outstanding or unfinished.
+    pub fn eof(&mut self) -> Result<(), ProtocolError> {
+        if let Some(e) = self.failed {
+            return Err(e);
+        }
+        if matches!(self.pending, Pending::Idle) && self.input.is_empty() {
+            self.state = State::Closed;
+            Ok(())
+        } else {
+            Err(self.fail(ProtocolError::Truncated))
+        }
+    }
+
+    /// Report that the TLS handshake after `STLS` succeeded. Cached capabilities are discarded.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtocolError::PlaintextAfterStls`] when octets were given to [`receive`](Self::receive) since the
+    /// `+OK`; [`ProtocolError::Unsolicited`] when `STLS` was not accepted.
+    pub fn tls_established(&mut self) -> Result<(), ProtocolError> {
+        if let Some(e) = self.failed {
+            return Err(e);
+        }
+        if self.state != State::TlsHandshake {
+            return Err(self.fail(ProtocolError::Unsolicited));
+        }
+        if !self.input.is_empty() {
+            return Err(self.fail(ProtocolError::PlaintextAfterStls));
+        }
+        self.state = State::Authorization;
+        self.config.tls_active = true;
+        self.capabilities = None;
+        Ok(())
+    }
+
+    /// Queue a command.
+    ///
+    /// An `AUTH` initial response is written on the command line only when `CAPA` announced `SASL` and the line
+    /// fits [`COMMAND_LIMIT`]; otherwise it is sent after the server's empty challenge (RFC 5034 sections 3
+    /// and 4).
+    ///
+    /// # Errors
+    ///
+    /// [`SendError`]; nothing is queued.
+    pub fn send(&mut self, command: Command) -> Result<(), SendError> {
+        if !matches!(self.pending, Pending::Idle) || !self.input.is_empty() {
+            return Err(SendError::Busy);
+        }
+        self.permitted(&command)?;
+        let verb = command.verb();
+        let asked = match &command {
+            Command::List(n) | Command::Uidl(n) => *n,
+            Command::Lang(range) => range.as_ref().map(|_| 0),
+            _ => None,
+        };
+        let utf8 = self
+            .capabilities
+            .as_ref()
+            .is_some_and(Capabilities::utf8_user);
+        let pending = if let Command::Auth { mechanism, initial } = command {
+            let deferred = self.encode_auth(mechanism, initial)?;
+            Pending::Auth(Auth {
+                deferred,
+                rounds: 0,
+                awaiting_caller: false,
+                cancelled: false,
+            })
+        } else {
+            command.encode(utf8, &mut self.output)?;
+            Pending::Status(verb, asked)
+        };
+        // PASS is permitted only immediately after an accepted USER.
+        self.user_accepted = false;
+        if verb == Verb::Quit && self.state == State::Transaction {
+            self.state = State::Update;
+        }
+        self.pending = pending;
+        Ok(())
+    }
+
+    /// Answer a challenge with a base64 line, which may be empty.
+    ///
+    /// # Errors
+    ///
+    /// [`SendError::WrongState`] without an unanswered challenge, [`SendError::Command`] when the line is not
+    /// base64 or is over the limit.
+    pub fn auth_response(&mut self, line: &str) -> Result<(), SendError> {
+        let limit = self.config.limits.auth_line;
+        let Pending::Auth(auth) = &mut self.pending else {
+            return Err(SendError::WrongState);
+        };
+        if !auth.awaiting_caller {
+            return Err(SendError::WrongState);
+        }
+        base64::decode(line.as_bytes()).map_err(|_| CommandError::BadCharacter)?;
+        if line.len() + 2 > limit {
+            return Err(CommandError::TooLong.into());
+        }
+        auth.awaiting_caller = false;
+        self.output.extend_from_slice(line.as_bytes());
+        self.output.extend_from_slice(b"\r\n");
+        Ok(())
+    }
+
+    /// Cancel the exchange with `*`; the server answers `-ERR`.
+    ///
+    /// # Errors
+    ///
+    /// [`SendError::WrongState`] without an unanswered challenge.
+    pub fn auth_cancel(&mut self) -> Result<(), SendError> {
+        match &mut self.pending {
+            Pending::Auth(auth) if auth.awaiting_caller => {
+                auth.awaiting_caller = false;
+                auth.cancelled = true;
+                self.output.extend_from_slice(b"*\r\n");
+                Ok(())
+            }
+            _ => Err(SendError::WrongState),
+        }
+    }
+
+    fn permitted(&self, command: &Command) -> Result<(), SendError> {
+        let authorization = self.state == State::Authorization;
+        let transaction = self.state == State::Transaction;
+        let ok = match command.verb() {
+            Verb::Quit | Verb::Capa | Verb::Lang => authorization || transaction,
+            Verb::User | Verb::Apop | Verb::Auth | Verb::Utf8 => authorization,
+            Verb::Pass => authorization && self.user_accepted,
+            // RFC 6856 section 2.1: not after UTF8.
+            Verb::Stls => authorization && !self.config.tls_active && !self.utf8,
+            _ => transaction,
+        };
+        if !ok {
+            return Err(SendError::WrongState);
+        }
+        let cleartext = match command {
+            Command::User(_) | Command::Pass(_) => true,
+            Command::Auth { mechanism, .. } => {
+                mechanism.eq_ignore_ascii_case("PLAIN") || mechanism.eq_ignore_ascii_case("LOGIN")
+            }
+            _ => false,
+        };
+        if cleartext && !self.config.tls_active && !self.config.allow_cleartext_auth {
+            return Err(SendError::CleartextRefused);
+        }
+        Ok(())
+    }
+
+    /// Write the `AUTH` line and return the initial response to hold back, if any.
+    fn encode_auth(
+        &mut self,
+        mechanism: String,
+        initial: Option<Secret>,
+    ) -> Result<Option<Secret>, SendError> {
+        if let Some(initial) = &initial {
+            crate::command::initial_response(initial.expose())?;
+            if initial.expose().len() + 2 > self.config.limits.auth_line {
+                return Err(CommandError::TooLong.into());
+            }
+        }
+        let announced = self.capabilities.as_ref().is_some_and(|c| c.has("SASL"));
+        let inline = initial.as_ref().is_some_and(|i| {
+            announced && "AUTH ".len() + mechanism.len() + 1 + i.expose().len() + 2 <= COMMAND_LIMIT
+        });
+        let (on_line, held) = if inline {
+            (initial, None)
+        } else {
+            (None, initial)
+        };
+        Command::Auth {
+            mechanism,
+            initial: on_line,
+        }
+        .encode(false, &mut self.output)?;
+        Ok(held)
+    }
+
+    fn fail(&mut self, e: ProtocolError) -> ProtocolError {
+        self.failed = Some(e);
+        self.state = State::Failed;
+        self.pending = Pending::Idle;
+        self.input = LineBuffer::new();
+        self.output = Vec::new();
+        e
+    }
+
+    fn step(&mut self) -> Result<Option<Event>, ProtocolError> {
+        loop {
+            if self.state == State::TlsHandshake {
+                return if self.input.is_empty() {
+                    Ok(None)
+                } else {
+                    Err(ProtocolError::PlaintextAfterStls)
+                };
+            }
+            let limit = match &self.pending {
+                Pending::Block(Block::Message) => self.config.limits.data_line,
+                Pending::Auth(_) => self.config.limits.auth_line.max(REPLY_LIMIT),
+                _ => REPLY_LIMIT,
+            };
+            let Some(line) = self.input.next_line(limit)? else {
+                return Ok(None);
+            };
+            let event = match mem::replace(&mut self.pending, Pending::Idle) {
+                Pending::Idle => return Err(ProtocolError::Unsolicited),
+                Pending::Greeting => Some(self.greeting(&line)?),
+                Pending::Status(verb, asked) => self.status(verb, asked, &line)?,
+                Pending::Block(block) => self.block(block, &line)?,
+                Pending::Auth(auth) => self.auth(auth, &line)?,
+            };
+            if event.is_some() {
+                return Ok(event);
+            }
+        }
+    }
+
+    fn greeting(&mut self, line: &[u8]) -> Result<Event, ProtocolError> {
+        let reply = Reply::parse(line).map_err(|_| ProtocolError::BadReply)?;
+        if !reply.ok {
+            self.state = State::Closed;
+            return Ok(Event::Refused(None, reply));
+        }
+        self.state = State::Authorization;
+        self.timestamp = apop_timestamp(&reply.text).map(<[u8]>::to_vec);
+        Ok(Event::Greeting {
+            reply,
+            apop_timestamp: self.timestamp.clone(),
+        })
+    }
+
+    fn status(
+        &mut self,
+        verb: Verb,
+        asked: Option<u32>,
+        line: &[u8],
+    ) -> Result<Option<Event>, ProtocolError> {
+        let reply = Reply::parse(line).map_err(|_| ProtocolError::BadReply)?;
+        if verb == Verb::Quit {
+            self.state = State::Closed;
+        }
+        if !reply.ok {
+            return Ok(Some(Event::Refused(Some(verb), reply)));
+        }
+        let event = match (verb, asked) {
+            (Verb::List, None) => return Ok(self.collect(Block::Scan(Vec::new()))),
+            (Verb::Uidl, None) => return Ok(self.collect(Block::Uid(Vec::new()))),
+            (Verb::Capa, _) => return Ok(self.collect(Block::Capa(Vec::new()))),
+            (Verb::Lang, None) => return Ok(self.collect(Block::Lang(Vec::new()))),
+            (Verb::Retr | Verb::Top, _) => {
+                self.pending = Pending::Block(Block::Message);
+                Event::MessageStart(reply)
+            }
+            (Verb::Stat, _) => Event::Stat(Stat::parse(&reply.text)?),
+            (Verb::List, Some(n)) => {
+                let listing = ScanListing::parse(&reply.text)?;
+                if listing.number != n {
+                    return Err(ProtocolError::Mismatch);
+                }
+                Event::ScanListing(listing)
+            }
+            (Verb::Uidl, Some(n)) => {
+                let listing = UidListing::parse(&reply.text)?;
+                if listing.number != n {
+                    return Err(ProtocolError::Mismatch);
+                }
+                Event::UidListing(listing)
+            }
+            (Verb::Stls, _) => {
+                // Anything already here was sent in clear text behind the reply.
+                if !self.input.is_empty() {
+                    return Err(ProtocolError::PlaintextAfterStls);
+                }
+                self.state = State::TlsHandshake;
+                Event::StartTls
+            }
+            (Verb::Pass | Verb::Apop, _) => {
+                self.state = State::Transaction;
+                Event::Authenticated(reply)
+            }
+            _ => {
+                self.user_accepted = verb == Verb::User;
+                self.utf8 |= verb == Verb::Utf8;
+                Event::Ok(verb, reply)
+            }
+        };
+        Ok(Some(event))
+    }
+
+    fn collect(&mut self, block: Block) -> Option<Event> {
+        self.pending = Pending::Block(block);
+        None
+    }
+
+    fn block(&mut self, mut block: Block, line: &[u8]) -> Result<Option<Event>, ProtocolError> {
+        let limits = self.config.limits;
+        let DotLine::Data(data) = dot::unstuff(line) else {
+            return Ok(Some(match block {
+                Block::Scan(v) => Event::ScanListings(v),
+                Block::Uid(v) => Event::UidListings(v),
+                Block::Capa(v) => {
+                    let capabilities = Capabilities(v);
+                    self.capabilities = Some(capabilities.clone());
+                    Event::Capabilities(capabilities)
+                }
+                Block::Lang(v) => Event::Languages(v),
+                Block::Message => Event::MessageEnd,
+            }));
+        };
+        let room = |len: usize, max: usize| {
+            if len < max {
+                Ok(())
+            } else {
+                Err(ProtocolError::TooMany)
+            }
+        };
+        let event = match &mut block {
+            Block::Scan(v) => {
+                room(v.len(), limits.entries)?;
+                v.push(ScanListing::parse(data)?);
+                None
+            }
+            Block::Uid(v) => {
+                room(v.len(), limits.entries)?;
+                v.push(UidListing::parse(data)?);
+                None
+            }
+            Block::Capa(v) => {
+                room(v.len(), limits.capabilities)?;
+                v.push(Capability::parse(data)?);
+                None
+            }
+            Block::Lang(v) => {
+                room(v.len(), limits.entries)?;
+                v.push(data.to_vec());
+                None
+            }
+            Block::Message => {
+                let mut data = data.to_vec();
+                data.extend_from_slice(b"\r\n");
+                Some(Event::MessageData(data))
+            }
+        };
+        self.pending = Pending::Block(block);
+        Ok(event)
+    }
+
+    fn auth(&mut self, mut auth: Auth, line: &[u8]) -> Result<Option<Event>, ProtocolError> {
+        if auth.awaiting_caller {
+            return Err(ProtocolError::Unsolicited);
+        }
+        if !line.starts_with(b"+ ") {
+            let reply = Reply::parse(line).map_err(|_| ProtocolError::BadReply)?;
+            if !reply.ok {
+                return Ok(Some(Event::Refused(Some(Verb::Auth), reply)));
+            }
+            // Success after `*`, or before a held initial response was sent, is not an authentication.
+            if auth.cancelled || auth.deferred.is_some() {
+                return Err(ProtocolError::Unsolicited);
+            }
+            self.state = State::Transaction;
+            return Ok(Some(Event::Authenticated(reply)));
+        }
+        if auth.cancelled {
+            return Err(ProtocolError::Unsolicited);
+        }
+        auth.rounds += 1;
+        if auth.rounds > self.config.limits.auth_rounds {
+            return Err(ProtocolError::TooMany);
+        }
+        let event = match Continuation::parse(line) {
+            Ok(Continuation(challenge)) => {
+                if let Some(held) = auth.deferred.take() {
+                    // The server asks for a held initial response with an empty challenge.
+                    if !challenge.expose().is_empty() {
+                        return Err(ProtocolError::Unsolicited);
+                    }
+                    if held.expose() != b"=" {
+                        self.output.extend_from_slice(held.expose());
+                    }
+                    self.output.extend_from_slice(b"\r\n");
+                    None
+                } else {
+                    auth.awaiting_caller = true;
+                    Some(Event::Challenge(challenge))
+                }
+            }
+            Err(ReplyError::BadCharacter) => {
+                auth.cancelled = true;
+                auth.deferred = None;
+                self.output.extend_from_slice(b"*\r\n");
+                Some(Event::BadChallenge)
+            }
+            Err(_) => return Err(ProtocolError::BadReply),
+        };
+        self.pending = Pending::Auth(auth);
+        Ok(event)
+    }
+}
