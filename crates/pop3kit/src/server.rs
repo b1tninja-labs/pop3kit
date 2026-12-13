@@ -1,5 +1,5 @@
-//! A small server engine over an in-memory maildrop, enough to be the peer of a client in a test. It answers the
-//! transaction commands itself and leaves who may log in to the caller.
+//! A small server engine over a maildrop of messages held in memory or streamed from the caller, enough to be the
+//! peer of a client in a test. It answers the transaction commands itself and leaves who may log in to the caller.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -23,6 +23,14 @@ use crate::response::{Continuation, Reply, ReplyError, apop_timestamp};
 pub struct Message {
     data: Vec<u8>,
     uid: String,
+    /// Set for a message whose content the caller holds.
+    streamed: Option<Streamed>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Streamed {
+    octets: u64,
+    non_ascii: bool,
 }
 
 /// A message or unique-id the server cannot serve.
@@ -55,23 +63,53 @@ impl Message {
         Ok(Self {
             data,
             uid: uid.into(),
+            streamed: None,
         })
     }
 
-    /// The message.
+    /// A message the server does not hold: `RETR` and `TOP` of it are [`Request::Message`], and the caller then
+    /// gives the lines. `octets` is its size, CRLFs included, which `STAT` and `LIST` report and the lines must add
+    /// up to.
+    ///
+    /// # Errors
+    ///
+    /// [`MessageError`] for a bad unique-id.
+    pub fn streamed(octets: u64, uid: &str) -> Result<Self, MessageError> {
+        let mut message = Self::new(Vec::new(), uid)?;
+        message.streamed = Some(Streamed {
+            octets,
+            non_ascii: false,
+        });
+        Ok(message)
+    }
+
+    /// Say that a streamed message holds non-ASCII octets, so that it is refused outside UTF-8 mode before any of it
+    /// is sent (RFC 6856 section 2.1). A message held in memory is looked at instead.
+    #[must_use]
+    pub fn non_ascii(mut self) -> Self {
+        if let Some(streamed) = &mut self.streamed {
+            streamed.non_ascii = true;
+        }
+        self
+    }
+
+    /// The message; empty for a streamed one.
     #[must_use]
     pub fn data(&self) -> &[u8] {
         &self.data
+    }
+
+    /// Its size in octets.
+    #[must_use]
+    pub fn octets(&self) -> u64 {
+        self.streamed
+            .map_or(self.data.len() as u64, |streamed| streamed.octets)
     }
 
     /// Its unique-id.
     #[must_use]
     pub fn uid(&self) -> &str {
         &self.uid
-    }
-
-    fn octets(&self) -> u64 {
-        self.data.len() as u64
     }
 
     /// The header, the blank line and `lines` lines of the body.
@@ -141,6 +179,16 @@ pub enum Request {
     },
     /// The client's answer to a challenge, base64: the same three choices.
     AuthResponse(Secret),
+    /// `RETR` or `TOP` of a [streamed](Message::streamed) message. Give its lines to [`Server::message_line`] and
+    /// finish with [`Server::message_end`], taking the output as it grows; or refuse with
+    /// [`Server::message_unavailable`]. Commands the client pipelined wait until then, so do not read more from the
+    /// transport meanwhile.
+    Message {
+        /// The message number.
+        number: u32,
+        /// For `TOP`, how many body lines.
+        top: Option<u32>,
+    },
     /// `STLS` was answered `+OK`. Send the output, handshake, then call [`Server::tls_established`].
     StartTls,
     /// `QUIT` was answered; send the output and close.
@@ -149,6 +197,30 @@ pub enum Request {
         removed: Vec<u32>,
     },
 }
+
+/// The caller's source gave something that cannot be sent as the message it announced. The answer is left without
+/// its final line, so that the client cannot take a damaged message for a whole one; close the connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceError {
+    /// Not one line ending in CRLF, with no other CR or LF.
+    Line,
+    /// Non-ASCII octets outside UTF-8 mode.
+    NotAscii,
+    /// More octets than the message's size, or fewer at the end of it.
+    Size,
+}
+
+impl fmt::Display for SourceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Line => "message source gave something that is not one CRLF line",
+            Self::NotAscii => "message source gave non-ASCII octets outside UTF-8 mode",
+            Self::Size => "message source does not match the size of the message",
+        })
+    }
+}
+
+impl core::error::Error for SourceError {}
 
 /// Why a [`Server`] call failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +231,8 @@ pub enum ServerError {
     NotAsked,
     /// The text or challenge given cannot be sent.
     Reply(ReplyError),
+    /// The message source failed. The session is over.
+    Source(SourceError),
 }
 
 impl fmt::Display for ServerError {
@@ -167,6 +241,7 @@ impl fmt::Display for ServerError {
             Self::Protocol(e) => e.fmt(f),
             Self::NotAsked => f.write_str("no request is waiting for this answer"),
             Self::Reply(e) => e.fmt(f),
+            Self::Source(e) => e.fmt(f),
         }
     }
 }
@@ -187,6 +262,28 @@ enum Waiting {
     /// The caller decides a login; inside `AUTH` the number counts the challenges so far.
     Decision(Option<usize>),
     ClientResponse(usize),
+    /// The caller sends a message.
+    Source(Sending),
+}
+
+/// How far a streamed message has got.
+#[derive(Clone, Copy)]
+struct Sending {
+    /// The size of the whole message.
+    size: u64,
+    sent: u64,
+    top: Option<u32>,
+    /// Body lines sent, once the blank line has been.
+    body: Option<u32>,
+    /// The `+OK` has been written.
+    started: bool,
+}
+
+impl Sending {
+    /// Whether `TOP` has all it asked for.
+    fn enough(&self) -> bool {
+        matches!((self.top, self.body), (Some(want), Some(got)) if got >= want)
+    }
 }
 
 /// A POP3 server session without I/O, holding its maildrop in memory.
@@ -201,7 +298,8 @@ pub struct Server {
     user: Option<String>,
     utf8: bool,
     errors: usize,
-    failed: Option<ProtocolError>,
+    /// What ended the session.
+    failed: Option<ServerError>,
 }
 
 impl fmt::Debug for Server {
@@ -255,7 +353,8 @@ impl Server {
         }
     }
 
-    /// The octets to send. `RETR` puts a whole message here.
+    /// The octets to send. `RETR` of a message held in memory puts the whole of it here, once for each pipelined
+    /// command; a [streamed](Message::streamed) one arrives a line at a time.
     #[must_use]
     pub fn take_output(&mut self) -> Vec<u8> {
         mem::take(&mut self.output)
@@ -268,13 +367,15 @@ impl Server {
     /// [`ServerError::Protocol`], permanently.
     pub fn poll(&mut self) -> Result<Option<Request>, ServerError> {
         if let Some(e) = self.failed {
-            return Err(ServerError::Protocol(e));
+            return Err(e);
         }
         loop {
             if self.errors > self.config.limits.errors {
                 return Err(self.fail(ProtocolError::TooMany));
             }
-            if self.phase == Phase::Closed || matches!(self.waiting, Waiting::Decision(_)) {
+            if self.phase == Phase::Closed
+                || matches!(self.waiting, Waiting::Decision(_) | Waiting::Source(_))
+            {
                 return Ok(None);
             }
             if self.phase == Phase::Tls {
@@ -358,6 +459,106 @@ impl Server {
         Ok(())
     }
 
+    /// Send one line of the message asked for by [`Request::Message`], with its CRLF, byte-stuffed. Returns whether
+    /// more lines are wanted: `false` once `TOP` has what it asked for, after which further lines are ignored.
+    ///
+    /// # Errors
+    ///
+    /// [`ServerError::NotAsked`] without such a request, [`ServerError::Source`] for a line that cannot be part of
+    /// the message.
+    pub fn message_line(&mut self, line: &[u8]) -> Result<bool, ServerError> {
+        let mut sending = self.sending()?;
+        if sending.enough() {
+            return Ok(false);
+        }
+        let Some(content) = line
+            .strip_suffix(b"\r\n")
+            .filter(|c| !c.iter().any(|&b| matches!(b, b'\r' | b'\n')))
+        else {
+            return Err(self.source_failed(SourceError::Line));
+        };
+        if !self.utf8 && !line.is_ascii() {
+            return Err(self.source_failed(SourceError::NotAscii));
+        }
+        sending.sent = sending.sent.saturating_add(line.len() as u64);
+        if sending.sent > sending.size {
+            return Err(self.source_failed(SourceError::Size));
+        }
+        self.start_message(&mut sending);
+        if line.first() == Some(&b'.') {
+            self.output.push(b'.');
+        }
+        self.output.extend_from_slice(line);
+        sending.body = match sending.body {
+            Some(lines) => Some(lines.saturating_add(1)),
+            None => content.is_empty().then_some(0),
+        };
+        self.waiting = Waiting::Source(sending);
+        Ok(!sending.enough())
+    }
+
+    /// End the message asked for by [`Request::Message`].
+    ///
+    /// # Errors
+    ///
+    /// [`ServerError::NotAsked`] without such a request, [`ServerError::Source`] with [`SourceError::Size`] when the
+    /// lines were fewer than the message, unless they were all `TOP` asked for.
+    pub fn message_end(&mut self) -> Result<(), ServerError> {
+        let mut sending = self.sending()?;
+        if !sending.enough() && sending.sent != sending.size {
+            return Err(self.source_failed(SourceError::Size));
+        }
+        self.start_message(&mut sending);
+        self.output.extend_from_slice(b".\r\n");
+        self.waiting = Waiting::Command;
+        Ok(())
+    }
+
+    /// Answer `-ERR` with this text in place of the message asked for, before any line of it has been sent.
+    ///
+    /// # Errors
+    ///
+    /// [`ServerError::NotAsked`] without such a request or after its first line, [`ServerError::Reply`] for text that
+    /// cannot be sent.
+    pub fn message_unavailable(&mut self, text: &str) -> Result<(), ServerError> {
+        if self.sending()?.started {
+            return Err(ServerError::NotAsked);
+        }
+        Reply::failure(text)
+            .encode(&mut self.output)
+            .map_err(ServerError::Reply)?;
+        self.waiting = Waiting::Command;
+        Ok(())
+    }
+
+    fn sending(&self) -> Result<Sending, ServerError> {
+        if let Some(e) = self.failed {
+            return Err(e);
+        }
+        match self.waiting {
+            Waiting::Source(sending) => Ok(sending),
+            _ => Err(ServerError::NotAsked),
+        }
+    }
+
+    fn start_message(&mut self, sending: &mut Sending) {
+        if !sending.started {
+            sending.started = true;
+            self.ok("message follows");
+        }
+    }
+
+    fn source_failed(&mut self, e: SourceError) -> ServerError {
+        self.end(ServerError::Source(e));
+        self.waiting = Waiting::Command;
+        ServerError::Source(e)
+    }
+
+    fn end(&mut self, e: ServerError) {
+        self.failed = Some(e);
+        self.input = LineBuffer::new();
+    }
+
     /// Report that the TLS handshake succeeded. Nothing said before it is remembered.
     ///
     /// # Errors
@@ -377,8 +578,7 @@ impl Server {
     }
 
     fn fail(&mut self, e: ProtocolError) -> ServerError {
-        self.failed = Some(e);
-        self.input = LineBuffer::new();
+        self.end(ServerError::Protocol(e));
         ServerError::Protocol(e)
     }
 
@@ -492,7 +692,7 @@ impl Server {
             Command::User(_) | Command::Apop { .. } | Command::Stls | Command::Utf8 => {
                 self.err("command not available");
             }
-            command => self.transaction(&command),
+            command => return Ok(self.transaction(&command)),
         }
         Ok(None)
     }
@@ -582,12 +782,14 @@ impl Server {
             .map(|(n, (m, _))| (n, m))
     }
 
-    fn transaction(&mut self, command: &Command) {
+    fn transaction(&mut self, command: &Command) -> Option<Request> {
         match *command {
             Command::Stat => {
                 let stat = Stat {
                     messages: self.live().count() as u64,
-                    octets: self.live().map(|(_, m)| m.octets()).sum(),
+                    octets: self
+                        .live()
+                        .fold(0, |sum, (_, m)| sum.saturating_add(m.octets())),
                 };
                 self.reply(&Reply::success(stat.encode()));
             }
@@ -628,15 +830,16 @@ impl Server {
             | Command::Uidl(Some(n))
             | Command::Retr(n)
             | Command::Dele(n)
-            | Command::Top { message: n, .. } => self.one_message(n, command),
+            | Command::Top { message: n, .. } => return self.one_message(n, command),
             _ => self.err("command not available"),
         }
+        None
     }
 
-    fn one_message(&mut self, number: u32, command: &Command) {
+    fn one_message(&mut self, number: u32, command: &Command) -> Option<Request> {
         let Some((_, message)) = self.live().find(|(n, _)| *n == number) else {
             self.err("no such message");
-            return;
+            return None;
         };
         match *command {
             Command::List(_) => {
@@ -660,19 +863,33 @@ impl Server {
                 self.ok("message deleted");
             }
             _ => {
-                let data = match *command {
-                    Command::Top { lines, .. } => message.top(lines),
-                    _ => message.data(),
-                }
-                .to_vec();
+                let top = match *command {
+                    Command::Top { lines, .. } => Some(lines),
+                    _ => None,
+                };
+                let streamed = message.streamed;
+                let data = top
+                    .map_or(message.data(), |lines| message.top(lines))
+                    .to_vec();
+                let non_ascii = streamed.map_or(!data.is_ascii(), |s| s.non_ascii);
                 // RFC 6856 sections 2.1 and 5: non-ASCII content needs UTF-8 mode.
-                if !self.utf8 && !data.is_ascii() {
+                if !self.utf8 && non_ascii {
                     self.err("[UTF8] message needs UTF-8 mode");
+                } else if let Some(streamed) = streamed {
+                    self.waiting = Waiting::Source(Sending {
+                        size: streamed.octets,
+                        sent: 0,
+                        top,
+                        body: None,
+                        started: false,
+                    });
+                    return Some(Request::Message { number, top });
                 } else {
                     self.ok("message follows");
                     self.block(&data);
                 }
             }
         }
+        None
     }
 }

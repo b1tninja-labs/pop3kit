@@ -7,7 +7,8 @@
 //! [`Reply`] and the listing types are the codec both are built on.
 //!
 //! Octets received are held until they are polled, so a caller that polls until `Ok(None)` between reads holds
-//! at most one line limit plus one read.
+//! at most one line limit plus one read. While a [`Request`] of the server waits for the caller nothing is polled, so
+//! the caller should answer it before reading again.
 //!
 //! ```
 //! use pop3kit::{Client, ClientConfig, Command, Event};
@@ -47,4 +48,4 @@ pub use error::ProtocolError;
 pub use limits::Limits;
 pub use listing::{Capabilities, Capability, Expire, LoginDelay, ScanListing, Stat, UidListing};
 pub use response::{Continuation, REPLY_LIMIT, Reply, ReplyError, ResponseCode, apop_timestamp};
-pub use server::{Message, MessageError, Request, Server, ServerConfig, ServerError};
+pub use server::{Message, MessageError, Request, Server, ServerConfig, ServerError, SourceError};

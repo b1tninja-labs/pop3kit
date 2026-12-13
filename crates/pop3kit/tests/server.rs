@@ -7,7 +7,7 @@ use pop3kit::sasl::{
 };
 use pop3kit::{
     Client, ClientConfig, Command, Event, Limits, Message, ProtocolError, Request, Secret, Server,
-    ServerConfig, ServerError, State,
+    ServerConfig, ServerError, SourceError, State,
 };
 
 const FIRST: &str = "Subject: one\r\n\r\n.dot\r\nline two\r\nline three\r\n";
@@ -281,6 +281,7 @@ fn exchange(client: &mut Client, server: &mut Server, chunk: usize) -> Vec<Event
             Request::Password { .. } | Request::Apop { .. } | Request::AuthResponse(_) => {
                 server.accept().unwrap();
             }
+            Request::Message { .. } => panic!("no message of this maildrop is streamed"),
             Request::StartTls | Request::Quit { .. } => break,
         }
     }
@@ -376,13 +377,16 @@ fn garbage_never_panics_the_server() {
     ];
     let mut x: u64 = 0x2545_f491_4f6c_dd1d;
     for _ in 0..3000 {
-        let mut server = server(ServerConfig {
-            stls: true,
-            utf8: true,
-            sasl: vec!["X".into()],
-            apop_timestamp: Some("<1@h>".into()),
-            ..cleartext()
-        });
+        let mut server = Server::new(
+            ServerConfig {
+                stls: true,
+                utf8: true,
+                sasl: vec!["X".into()],
+                apop_timestamp: Some("<1@h>".into()),
+                ..cleartext()
+            },
+            vec![Message::streamed(12, "s").unwrap()],
+        );
         for _ in 0..60 {
             x ^= x << 13;
             x ^= x >> 7;
@@ -390,10 +394,13 @@ fn garbage_never_panics_the_server() {
             server.receive(words[usize::try_from(x % words.len() as u64).unwrap()].as_bytes());
             if x & 0x100 != 0 {
                 let _ = server.poll();
-                let _ = match (x >> 16) % 4 {
+                let _ = match (x >> 16) % 7 {
                     0 => server.accept(),
                     1 => server.challenge("AAAA"),
                     2 => server.tls_established(),
+                    3 => server.message_line(b".x\r\n").map(drop),
+                    4 => server.message_line(b"\r\n").map(drop),
+                    5 => server.message_end(),
                     _ => Ok(()),
                 };
             }
@@ -514,4 +521,213 @@ fn password_mechanisms_are_not_offered_in_clear_text() {
         assert_eq!(send(&mut server, &format!("{line}\r\n")), Ok(None));
         assert!(output(&mut server).starts_with("-ERR "), "{line}");
     }
+}
+
+/// A server in the transaction state whose first message is streamed.
+fn streaming(utf8: bool, first: Message) -> Server {
+    let mut server = Server::new(
+        ServerConfig {
+            utf8,
+            ..cleartext()
+        },
+        vec![first, Message::new(SECOND, "uid-2").unwrap()],
+    );
+    send(&mut server, "USER a\r\nPASS b\r\n").unwrap();
+    server.accept().unwrap();
+    let _ = server.take_output();
+    server
+}
+
+fn first_streamed() -> Message {
+    Message::streamed(FIRST.len() as u64, "uid-1").unwrap()
+}
+
+#[test]
+fn server_streams_a_message() {
+    let mut server = streaming(false, first_streamed());
+    send(&mut server, "LIST 1\r\n").unwrap();
+    assert_eq!(output(&mut server), format!("+OK 1 {}\r\n", FIRST.len()));
+
+    // The pipelined STAT waits for the message.
+    assert_eq!(
+        send(&mut server, "RETR 1\r\nSTAT\r\n"),
+        Ok(Some(Request::Message {
+            number: 1,
+            top: None
+        }))
+    );
+    assert_eq!(output(&mut server), "");
+    assert_eq!(server.poll(), Ok(None));
+    let mut wire = String::new();
+    for line in FIRST.split_inclusive('\n') {
+        assert_eq!(server.message_line(line.as_bytes()), Ok(true));
+        // Each line can be sent before the next one is asked of the source.
+        let out = output(&mut server);
+        assert!(out.ends_with(line), "{out:?}");
+        wire.push_str(&out);
+    }
+    server.message_end().unwrap();
+    wire.push_str(&output(&mut server));
+    assert_eq!(
+        wire,
+        "+OK message follows\r\nSubject: one\r\n\r\n..dot\r\nline two\r\nline three\r\n.\r\n"
+    );
+    assert_eq!(server.message_end(), Err(ServerError::NotAsked));
+    assert_eq!(server.poll(), Ok(None));
+    assert!(output(&mut server).starts_with("+OK 2 "));
+
+    // TOP stops the source at the line it asked for.
+    assert_eq!(
+        send(&mut server, "TOP 1 1\r\n"),
+        Ok(Some(Request::Message {
+            number: 1,
+            top: Some(1)
+        }))
+    );
+    let wanted: Vec<bool> = FIRST
+        .split_inclusive('\n')
+        .map(|line| server.message_line(line.as_bytes()).unwrap())
+        .collect();
+    assert_eq!(wanted, [true, true, false, false, false]);
+    server.message_end().unwrap();
+    assert_eq!(
+        output(&mut server),
+        "+OK message follows\r\nSubject: one\r\n\r\n..dot\r\n.\r\n"
+    );
+
+    // A message the source no longer has.
+    send(&mut server, "RETR 1\r\n").unwrap();
+    server.message_unavailable("[SYS/TEMP] try later").unwrap();
+    assert_eq!(output(&mut server), "-ERR [SYS/TEMP] try later\r\n");
+    send(&mut server, "DELE 1\r\nRETR 1\r\n").unwrap();
+    assert!(output(&mut server).ends_with("-ERR no such message\r\n"));
+}
+
+#[test]
+fn a_client_reads_a_streamed_message() {
+    let mut server = streaming(false, first_streamed());
+    let mut client = Client::new(ClientConfig {
+        allow_cleartext_auth: true,
+        ..ClientConfig::default()
+    });
+    client.receive(b"+OK\r\n");
+    client.poll().unwrap();
+    client.send(Command::User("a".into())).unwrap();
+    client.receive(b"+OK\r\n");
+    client.poll().unwrap();
+    client.send(Command::Pass(Secret::new("b"))).unwrap();
+    client.receive(b"+OK\r\n");
+    client.poll().unwrap();
+    let _ = client.take_output();
+
+    client.send(Command::Retr(1)).unwrap();
+    server.receive(&client.take_output());
+    server.poll().unwrap();
+    let mut body = Vec::new();
+    let mut lines = FIRST.split_inclusive('\n');
+    let mut ended = false;
+    while !ended {
+        match lines.next() {
+            Some(line) => drop(server.message_line(line.as_bytes()).unwrap()),
+            None => server.message_end().unwrap(),
+        }
+        client.receive(&server.take_output());
+        while let Some(event) = client.poll().unwrap() {
+            match event {
+                Event::MessageData(line) => body.extend_from_slice(&line),
+                Event::MessageEnd => ended = true,
+                Event::MessageStart(_) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    assert_eq!(body, FIRST.as_bytes());
+}
+
+#[test]
+fn pipelined_retrievals_of_streamed_messages_are_served_one_at_a_time() {
+    let mut server = streaming(false, first_streamed());
+    let request = send(&mut server, &"RETR 1\r\n".repeat(1000)).unwrap();
+    for _ in 0..3 {
+        assert!(matches!(request, Some(Request::Message { .. })));
+        assert_eq!(server.poll(), Ok(None));
+        assert_eq!(output(&mut server), "");
+        for line in FIRST.split_inclusive('\n') {
+            server.message_line(line.as_bytes()).unwrap();
+        }
+        server.message_end().unwrap();
+        // One message, however many are asked for.
+        assert!(output(&mut server).len() < 2 * FIRST.len());
+        assert!(matches!(server.poll(), Ok(Some(Request::Message { .. }))));
+        server.message_unavailable("enough").unwrap();
+        let _ = output(&mut server);
+        assert!(server.poll().unwrap().is_some());
+    }
+}
+
+#[test]
+fn a_faulty_message_source_never_completes_an_answer() {
+    let too_long = "x".repeat(FIRST.len()) + "\r\n";
+    let cases: [(&[&str], SourceError); 8] = [
+        (&["no end"], SourceError::Line),
+        (&["bare\n"], SourceError::Line),
+        (&["a\rb\r\n"], SourceError::Line),
+        // Two lines at once, the second of which would end the block.
+        (&["a\r\n.\r\n"], SourceError::Line),
+        (&["\u{e9}\r\n"], SourceError::NotAscii),
+        (&[too_long.as_str()], SourceError::Size),
+        // Ended short of the size.
+        (&["Subject: one\r\n"], SourceError::Size),
+        (&[], SourceError::Size),
+    ];
+    for (lines, error) in cases {
+        let mut server = streaming(false, first_streamed());
+        send(&mut server, "RETR 1\r\nDELE 1\r\n").unwrap();
+        let result = lines
+            .iter()
+            .try_for_each(|line| server.message_line(line.as_bytes()).map(drop))
+            .and_then(|()| server.message_end());
+        assert_eq!(result, Err(ServerError::Source(error)), "{lines:?}");
+        assert!(!output(&mut server).ends_with(".\r\n"), "{lines:?}");
+        assert_eq!(server.poll(), Err(ServerError::Source(error)));
+        assert_eq!(server.message_end(), Err(ServerError::Source(error)));
+        assert_eq!(output(&mut server), "");
+    }
+
+    let mut server = streaming(false, first_streamed());
+    send(&mut server, "RETR 1\r\n").unwrap();
+    server.message_line(b"Subject: one\r\n").unwrap();
+    assert_eq!(
+        server.message_unavailable("late"),
+        Err(ServerError::NotAsked)
+    );
+    assert_eq!(server.accept(), Err(ServerError::NotAsked));
+}
+
+#[test]
+fn a_streamed_non_ascii_message_needs_utf8_mode() {
+    let line = "Subject: \u{e9}\r\n";
+    let message = || {
+        Message::streamed(line.len() as u64, "u")
+            .unwrap()
+            .non_ascii()
+    };
+    let mut server = streaming(true, message());
+    assert_eq!(send(&mut server, "RETR 1\r\n"), Ok(None));
+    assert!(output(&mut server).starts_with("-ERR [UTF8]"));
+
+    let mut server = Server::new(
+        ServerConfig {
+            utf8: true,
+            ..cleartext()
+        },
+        vec![message()],
+    );
+    send(&mut server, "UTF8\r\nUSER a\r\nPASS b\r\n").unwrap();
+    server.accept().unwrap();
+    let _ = server.take_output();
+    assert!(send(&mut server, "RETR 1\r\n").unwrap().is_some());
+    server.message_line(line.as_bytes()).unwrap();
+    server.message_end().unwrap();
+    assert!(output(&mut server).ends_with(&format!("{line}.\r\n")));
 }

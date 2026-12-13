@@ -18,7 +18,9 @@ assert_eq!(to_send, b"CAPA\r\n");
   time. `STLS` hands the handshake to the caller and treats early clear text as an attack. When `CAPA` announces
   `PIPELINING`, several commands may be outstanding (`Limits::outstanding`) and are answered in order; the login
   commands, `UTF8` and `STLS` still go alone.
-- `Server`: a small engine over an in-memory maildrop, meant as the peer in tests.
+- `Server`: a small engine meant as the peer in tests. A message is held in memory, or streamed: `RETR` and `TOP` of a
+  `Message::streamed` ask the caller for the lines, and pipelined commands wait. A source that gives a bad line or does
+  not add up to the message's size ends the session without the final line.
 - `Command`, `Reply`, the listing types: the codec, usable alone.
 - `Client::authenticate` drives `AUTH` with a mechanism of `mxkit-sasl`, re-exported as `pop3kit::sasl` (PLAIN,
   EXTERNAL, OAUTHBEARER, SCRAM). A success the mechanism does not accept, such as a `SCRAM` server that has not proved

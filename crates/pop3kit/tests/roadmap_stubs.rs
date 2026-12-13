@@ -20,12 +20,6 @@ fn server_lang() {
 }
 
 #[test]
-#[ignore = "pop3.server.stream"]
-fn server_streams_a_message() {
-    unimplemented!()
-}
-
-#[test]
 #[ignore = "pop3.tls.driver"]
 fn tls_driver() {
     unimplemented!()

@@ -19,7 +19,7 @@ come from `mxkit-core`, the SASL mechanisms from `mxkit-sasl`.
 | `response` | status lines (512 octets), response codes, `AUTH` continuations, the APOP timestamp |
 | `listing` | `Stat`, scan and unique-id listings, capabilities |
 | `client` | the client session: commands in, events out, in order |
-| `server` | a small server over an in-memory maildrop, the test peer |
+| `server` | a small server, the test peer; messages in memory or streamed from the caller |
 
 ## Design
 
@@ -44,8 +44,11 @@ come from `mxkit-core`, the SASL mechanisms from `mxkit-sasl`.
   caller allows them, and the server does not announce those mechanisms in clear text.
 - **Secrets.** Passwords and exchange lines are `Secret`, hidden from `Debug`; the sessions' `Debug` leaves the
   buffers out; errors carry no input. Nothing is wiped from memory.
-- **Server.** It answers the transaction commands itself and asks the caller only about logins and TLS. It writes a
-  whole message into its output buffer, which is enough for a test peer.
+- **Server.** It answers the transaction commands itself and asks the caller about logins, TLS and streamed messages.
+  A message held in memory is written whole into the output buffer, once for each pipelined `RETR`, which is enough for
+  a test peer. A streamed one is written as its lines are given, and nothing else is read meanwhile. Its size is
+  declared beforehand, so a short or faulty source is detected and the answer is left unfinished rather than passed
+  off as the message.
 
 ## Not in scope
 
