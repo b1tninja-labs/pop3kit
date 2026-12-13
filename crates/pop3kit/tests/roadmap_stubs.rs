@@ -2,12 +2,6 @@
 //! built.
 
 #[test]
-#[ignore = "pop3.client.pipelining"]
-fn client_pipelining() {
-    unimplemented!()
-}
-
-#[test]
 #[ignore = "pop3.auth.apop-digest"]
 fn apop_digest() {
     unimplemented!()

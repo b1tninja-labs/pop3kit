@@ -15,7 +15,9 @@ assert_eq!(to_send, b"CAPA\r\n");
 ```
 
 - `Client`: the session, with typed results for `STAT`, `LIST`, `UIDL`, `CAPA`, and `RETR`/`TOP` streamed a line at a
-  time. `STLS` hands the handshake to the caller and treats early clear text as an attack.
+  time. `STLS` hands the handshake to the caller and treats early clear text as an attack. When `CAPA` announces
+  `PIPELINING`, several commands may be outstanding (`Limits::outstanding`) and are answered in order; the login
+  commands, `UTF8` and `STLS` still go alone.
 - `Server`: a small engine over an in-memory maildrop, meant as the peer in tests.
 - `Command`, `Reply`, the listing types: the codec, usable alone.
 - `Client::authenticate` drives `AUTH` with a mechanism of `mxkit-sasl`, re-exported as `pop3kit::sasl` (PLAIN,

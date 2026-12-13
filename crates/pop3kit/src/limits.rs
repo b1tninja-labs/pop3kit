@@ -14,6 +14,8 @@ pub struct Limits {
     pub auth_rounds: usize,
     /// How many refused commands and logins a [`Server`](crate::Server) tolerates before it ends the session.
     pub errors: usize,
+    /// Most commands a [`Client`](crate::Client) keeps outstanding when it pipelines.
+    pub outstanding: usize,
 }
 
 impl Default for Limits {
@@ -25,6 +27,7 @@ impl Default for Limits {
             capabilities: 128,
             auth_rounds: 16,
             errors: 16,
+            outstanding: 64,
         }
     }
 }

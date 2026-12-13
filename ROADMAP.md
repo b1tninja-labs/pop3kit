@@ -71,7 +71,7 @@ path is in place; the first milestone was built alongside it.
 
 | Status | Obligation | Anchor | Test |
 |---|---|---|---|
-| [open] | `pop3.client.pipelining`: several commands outstanding when PIPELINING is announced, answers matched in order | RFC 2449 §6.6 | `crates/pop3kit/tests/roadmap_stubs.rs::client_pipelining` |
+| [ok] | `pop3.client.pipelining`: several commands outstanding when PIPELINING is announced, answers matched in order | RFC 2449 §6.6 | `crates/pop3kit/tests/client.rs::client_pipelining` |
 | [open] | `pop3.server.stream`: the server peer sends a message from a caller's source line by line instead of from memory | RFC 1939 §3 | `crates/pop3kit/tests/roadmap_stubs.rs::server_streams_a_message` |
 | [open] | `pop3.utf8.lang-server`: the server peer answers LANG | RFC 6856 §3 | `crates/pop3kit/tests/roadmap_stubs.rs::server_lang` |
 | [open] | `pop3.tls.driver`: an I/O driver runs Implicit TLS and STLS and checks the server identity (decision D3) | RFC 8314 §3.1; RFC 7817 (text not read) | `crates/pop3kit/tests/roadmap_stubs.rs::tls_driver` |

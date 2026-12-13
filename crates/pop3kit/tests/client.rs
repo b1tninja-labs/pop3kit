@@ -929,3 +929,229 @@ fn sasl_secrets_are_not_shown() {
     assert!(!shown.contains("hunter2"), "{shown}");
     assert!(!shown.contains("aHVudGVy"), "{shown}");
 }
+
+/// A logged-in client that knows the server pipelines.
+fn pipelining(config: ClientConfig) -> Client {
+    let mut client = logged_in(config);
+    capa(&mut client, "PIPELINING\r\n");
+    client
+}
+
+fn events(client: &mut Client, data: &str) -> Vec<Event> {
+    client.receive(data.as_bytes());
+    let mut events = Vec::new();
+    while let Some(event) = client.poll().unwrap() {
+        events.push(event);
+    }
+    events
+}
+
+#[test]
+fn client_pipelining() {
+    // Without the capability, one command at a time.
+    let mut client = logged_in(ClientConfig::default());
+    client.send(Command::Noop).unwrap();
+    assert_eq!(client.send(Command::Noop), Err(SendError::Busy));
+
+    let mut client = pipelining(ClientConfig::default());
+    for command in [
+        Command::Stat,
+        Command::List(None),
+        Command::Retr(1),
+        Command::Dele(1),
+        Command::Retr(9),
+        Command::Uidl(Some(2)),
+        Command::Quit,
+    ] {
+        client.send(command).unwrap();
+    }
+    assert_eq!(client.outstanding(), 7);
+    assert_eq!(client.state(), State::Update);
+    assert_eq!(client.send(Command::Capa), Err(SendError::WrongState));
+    assert_eq!(
+        sent(&mut client),
+        "STAT\r\nLIST\r\nRETR 1\r\nDELE 1\r\nRETR 9\r\nUIDL 2\r\nQUIT\r\n"
+    );
+    // One octet at a time, and each answer goes to its command.
+    let wire =
+        "+OK 1 3\r\n+OK\r\n1 3\r\n.\r\n+OK\r\nx\r\n.\r\n+OK\r\n-ERR no\r\n+OK 2 b\r\n+OK bye\r\n";
+    let mut got = Vec::new();
+    for octet in wire.as_bytes().chunks(1) {
+        client.receive(octet);
+        while let Some(event) = client.poll().unwrap() {
+            got.push(event);
+        }
+    }
+    assert!(
+        matches!(
+            got.as_slice(),
+            [
+                Event::Stat(_),
+                Event::ScanListings(_),
+                Event::MessageStart(_),
+                Event::MessageData(_),
+                Event::MessageEnd,
+                Event::Ok(Verb::Dele, _),
+                Event::Refused(Some(Verb::Retr), _),
+                Event::UidListing(_),
+                Event::Ok(Verb::Quit, _),
+            ]
+        ),
+        "{got:?}"
+    );
+    assert_eq!(client.outstanding(), 0);
+    assert_eq!(client.state(), State::Closed);
+    assert_eq!(client.eof(), Ok(()));
+
+    // A command may be queued while an earlier answer is still arriving (RFC 2449 section 6.6).
+    let mut client = pipelining(ClientConfig::default());
+    client.send(Command::Uidl(None)).unwrap();
+    client.receive(b"+OK\r\n1 a\r\n");
+    assert_eq!(client.poll(), Ok(None));
+    client.send(Command::Dele(1)).unwrap();
+    assert!(matches!(
+        events(&mut client, ".\r\n+OK\r\n")[..],
+        [Event::UidListings(_), Event::Ok(Verb::Dele, _)]
+    ));
+}
+
+#[test]
+fn login_and_stls_are_never_pipelined() {
+    let mut client = greeted(tls());
+    capa(&mut client, "PIPELINING\r\nSASL PLAIN\r\n");
+    let alone = [
+        Command::User("mrose".into()),
+        Command::Apop {
+            name: "mrose".into(),
+            digest: ApopDigest([0; 16]),
+        },
+        auth("PLAIN", None),
+        Command::Utf8,
+    ];
+    // Not behind another command.
+    client.send(Command::Capa).unwrap();
+    for command in &alone {
+        assert_eq!(client.send(command.clone()), Err(SendError::Busy));
+    }
+    feed(&mut client, "-ERR\r\n");
+    // And nothing behind them.
+    for command in alone {
+        let mut client = greeted(tls());
+        capa(&mut client, "PIPELINING\r\n");
+        client.send(command).unwrap();
+        assert_eq!(client.send(Command::Capa), Err(SendError::Busy));
+    }
+
+    let mut client = greeted(ClientConfig::default());
+    capa(&mut client, "PIPELINING\r\nSTLS\r\n");
+    client.send(Command::Capa).unwrap();
+    assert_eq!(client.send(Command::Stls), Err(SendError::Busy));
+    feed(&mut client, "-ERR\r\n");
+    client.send(Command::Stls).unwrap();
+    assert_eq!(client.send(Command::Capa), Err(SendError::Busy));
+    assert_eq!(client.send(Command::Quit), Err(SendError::Busy));
+
+    // Nothing follows QUIT, in either state.
+    client = greeted(tls());
+    capa(&mut client, "PIPELINING\r\n");
+    client.send(Command::Quit).unwrap();
+    assert_eq!(client.send(Command::Capa), Err(SendError::WrongState));
+}
+
+#[test]
+fn outstanding_commands_are_bounded() {
+    let mut client = pipelining(ClientConfig {
+        limits: Limits {
+            outstanding: 3,
+            ..Limits::default()
+        },
+        ..ClientConfig::default()
+    });
+    for _ in 0..3 {
+        client.send(Command::Noop).unwrap();
+    }
+    assert_eq!(client.send(Command::Noop), Err(SendError::Busy));
+    client.receive(b"+OK\r\n");
+    client.poll().unwrap();
+    client.send(Command::Noop).unwrap();
+}
+
+#[test]
+fn pipelined_answers_out_of_step_are_errors() {
+    let pipelined = |commands: &[Command]| {
+        let mut client = pipelining(ClientConfig::default());
+        for command in commands {
+            client.send(command.clone()).unwrap();
+        }
+        client
+    };
+    let fails = |mut client: Client, wire: &str| {
+        client.receive(wire.as_bytes());
+        loop {
+            match client.poll() {
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("accepted {wire:?}"),
+                Err(e) => return e,
+            }
+        }
+    };
+    let two = [Command::List(Some(1)), Command::List(Some(2))];
+    // Answered in the wrong order.
+    assert_eq!(
+        fails(pipelined(&two), "+OK 2 5\r\n+OK 1 5\r\n"),
+        ProtocolError::Mismatch
+    );
+    // One answer too many.
+    assert_eq!(
+        fails(pipelined(&two), "+OK 1 5\r\n+OK 2 5\r\n+OK\r\n"),
+        ProtocolError::Unsolicited
+    );
+    // A block where a line was due.
+    assert_eq!(
+        fails(pipelined(&two), "+OK 1 5\r\n1 5\r\n.\r\n"),
+        ProtocolError::BadReply
+    );
+    // A refusal followed by the block it refused.
+    assert_eq!(
+        fails(
+            pipelined(&[Command::Retr(1), Command::Noop]),
+            "-ERR no\r\ntext\r\n.\r\n"
+        ),
+        ProtocolError::BadReply
+    );
+
+    // Too few, and then the end of the stream.
+    let mut client = pipelined(&two);
+    assert_eq!(events(&mut client, "+OK 1 5\r\n").len(), 1);
+    assert_eq!(client.eof(), Err(ProtocolError::Truncated));
+
+    // A third answer, whole or in part, that was already here when the third command was queued.
+    for (early, rest) in [
+        ("+OK\r\n+OK\r\n+OK 2 5\r\n", ""),
+        ("+OK\r\n+OK\r\n+OK 2", " 5\r\n"),
+    ] {
+        let mut client = pipelined(&[Command::Noop, Command::Noop]);
+        client.receive(early.as_bytes());
+        assert!(matches!(client.poll(), Ok(Some(Event::Ok(Verb::Noop, _)))));
+        client.send(Command::List(Some(2))).unwrap();
+        assert!(matches!(client.poll(), Ok(Some(Event::Ok(Verb::Noop, _)))));
+        client.receive(rest.as_bytes());
+        assert_eq!(client.poll(), Err(ProtocolError::Unsolicited), "{early:?}");
+    }
+}
+
+#[test]
+fn an_auth_answer_sent_before_the_response_is_refused() {
+    // The success is here before the client has answered the challenge.
+    let mut client = greeted(tls());
+    client.send(auth("PLAIN", Some("dGVzdA=="))).unwrap();
+    client.receive(b"+ \r\n+OK\r\n");
+    assert_eq!(client.poll(), Err(ProtocolError::Unsolicited));
+
+    let mut client = greeted(tls());
+    client.send(auth("X", None)).unwrap();
+    client.receive(b"+ \r\n+OK\r\n");
+    assert!(matches!(client.poll(), Ok(Some(Event::Challenge(_)))));
+    client.auth_response("").unwrap();
+    assert_eq!(client.poll(), Err(ProtocolError::Unsolicited));
+}

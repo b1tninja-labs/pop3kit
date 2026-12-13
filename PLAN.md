@@ -18,7 +18,7 @@ come from `mxkit-core`, the SASL mechanisms from `mxkit-sasl`.
 | `command` | `Command`, parsed and written, 255 octets |
 | `response` | status lines (512 octets), response codes, `AUTH` continuations, the APOP timestamp |
 | `listing` | `Stat`, scan and unique-id listings, capabilities |
-| `client` | the client session: one command outstanding, events out |
+| `client` | the client session: commands in, events out, in order |
 | `server` | a small server over an in-memory maildrop, the test peer |
 
 ## Design
@@ -27,6 +27,11 @@ come from `mxkit-core`, the SASL mechanisms from `mxkit-sasl`.
   handshake, closed and failed. A protocol error is permanent: there is no safe place to resume.
 - **Streaming.** `RETR` and `TOP` yield one unstuffed line per event, so a message is never held whole by the client.
   Listings are collected, under a count limit.
+- **Pipelining.** Only when announced, and up to a caller's count. `USER`, `PASS`, `APOP`, `AUTH`, `UTF8` and `STLS`
+  change what may be sent next, so nothing is queued with them, though RFC 2449 would allow `USER` and `PASS`
+  together; nothing follows `QUIT`. A line that began to arrive before its command was queued, or before the last line
+  of an `AUTH` exchange was written, is unsolicited. An extra answer that arrives after that cannot be told from the
+  right one, except where the answer names its message.
 - **STLS.** The `+OK` must be the last octets received. Anything behind it, or given to the session before the caller
   reports the handshake, is fatal. After the handshake the capabilities are dropped. The server does the same for
   commands behind `STLS`. The APOP timestamp is kept, since no second greeting is sent; it crossed the network in

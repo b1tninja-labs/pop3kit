@@ -1,6 +1,7 @@
 //! The client session.
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -102,7 +103,8 @@ pub enum SendError {
     Command(CommandError),
     /// The command is not permitted now.
     WrongState,
-    /// An answer is outstanding, or received octets have not been polled.
+    /// An answer is outstanding and this command may not be pipelined behind it (see [`Client::send`]), or received
+    /// octets have not been polled.
     Busy,
     /// A password would cross the network in clear text.
     CleartextRefused,
@@ -155,7 +157,6 @@ struct Auth {
 
 /// What the next line from the server answers.
 enum Pending {
-    Idle,
     Greeting,
     /// A command; the number is the message asked about, and for `LANG` marks that a range was given.
     Status(Verb, Option<u32>),
@@ -163,13 +164,34 @@ enum Pending {
     Auth(Auth),
 }
 
-/// A POP3 client session without I/O. One command is outstanding at a time.
+/// An answer the server owes.
+struct Outstanding {
+    pending: Pending,
+    /// How many octets had arrived when this side last wrote for it. A line of the answer that began to arrive
+    /// before that was not an answer to it.
+    from: u64,
+}
+
+/// Whether nothing may be outstanding before this command, nor be queued behind it: the login commands, `UTF8` and
+/// `STLS` change what may be sent next, and RFC 2595 section 4 forbids anything behind `STLS`.
+fn goes_alone(verb: Verb) -> bool {
+    matches!(
+        verb,
+        Verb::User | Verb::Pass | Verb::Apop | Verb::Auth | Verb::Utf8 | Verb::Stls
+    )
+}
+
+/// A POP3 client session without I/O. One command is outstanding at a time, or several when the server announces
+/// `PIPELINING` (RFC 2449 section 6.6).
 pub struct Client {
     config: ClientConfig,
     input: LineBuffer,
     output: Vec<u8>,
     state: State,
-    pending: Pending,
+    /// Oldest first; the server answers in order.
+    queue: VecDeque<Outstanding>,
+    /// Octets given to [`receive`](Self::receive) so far.
+    received: u64,
     failed: Option<ProtocolError>,
     capabilities: Option<Capabilities>,
     timestamp: Option<Vec<u8>>,
@@ -196,7 +218,11 @@ impl Client {
             input: LineBuffer::new(),
             output: Vec::new(),
             state: State::Greeting,
-            pending: Pending::Greeting,
+            queue: VecDeque::from([Outstanding {
+                pending: Pending::Greeting,
+                from: 0,
+            }]),
+            received: 0,
             failed: None,
             capabilities: None,
             timestamp: None,
@@ -232,8 +258,15 @@ impl Client {
     /// Give the session octets from the transport.
     pub fn receive(&mut self, data: &[u8]) {
         if self.failed.is_none() {
+            self.received = self.received.saturating_add(data.len() as u64);
             self.input.push(data);
         }
+    }
+
+    /// How many answers the server owes, the greeting included.
+    #[must_use]
+    pub fn outstanding(&self) -> usize {
+        self.queue.len()
     }
 
     /// The octets to send, which may hold a password.
@@ -264,7 +297,7 @@ impl Client {
         if let Some(e) = self.failed {
             return Err(e);
         }
-        if matches!(self.pending, Pending::Idle) && self.input.is_empty() {
+        if self.queue.is_empty() && self.input.is_empty() {
             self.state = State::Closed;
             Ok(())
         } else {
@@ -342,6 +375,15 @@ impl Client {
 
     /// Queue a command.
     ///
+    /// While an answer is outstanding, another command is queued only if `CAPA` announced `PIPELINING` (RFC 2449
+    /// section 6.6) and fewer than [`Limits::outstanding`] are waiting. `USER`, `PASS`, `APOP`, `AUTH`, `UTF8` and
+    /// `STLS` go alone: nothing is queued behind them, and they are not queued behind anything. Nothing follows
+    /// `QUIT`. Events come in the order of the commands. An answer that begins to arrive before its command was
+    /// queued ends the session.
+    ///
+    /// The server's answers must be read while pipelined commands are being written: a caller whose writes block
+    /// must not queue more than the transport can hold.
+    ///
     /// An `AUTH` initial response is written on the command line only when `CAPA` announced `SASL` and the line
     /// fits [`COMMAND_LIMIT`]; otherwise it is sent after the server's empty challenge (RFC 5034 sections 3
     /// and 4).
@@ -354,9 +396,7 @@ impl Client {
     }
 
     fn queue(&mut self, command: Command, sasl: Option<Mechanism>) -> Result<(), SendError> {
-        if !matches!(self.pending, Pending::Idle) || !self.input.is_empty() {
-            return Err(SendError::Busy);
-        }
+        self.may_follow(command.verb())?;
         self.permitted(&command)?;
         let verb = command.verb();
         let asked = match &command {
@@ -386,7 +426,40 @@ impl Client {
         if verb == Verb::Quit && self.state == State::Transaction {
             self.state = State::Update;
         }
-        self.pending = pending;
+        self.queue.push_back(Outstanding {
+            pending,
+            from: self.received,
+        });
+        Ok(())
+    }
+
+    /// Whether a command may be queued behind what is already waiting.
+    fn may_follow(&self, verb: Verb) -> Result<(), SendError> {
+        if self.queue.is_empty() {
+            // Octets that nothing asked for must not become the answer to this command.
+            return if self.input.is_empty() {
+                Ok(())
+            } else {
+                Err(SendError::Busy)
+            };
+        }
+        let pipelining = self
+            .capabilities
+            .as_ref()
+            .is_some_and(|c| c.has("PIPELINING"));
+        if !pipelining || goes_alone(verb) || self.queue.len() >= self.config.limits.outstanding {
+            return Err(SendError::Busy);
+        }
+        for waiting in &self.queue {
+            match waiting.pending {
+                Pending::Status(Verb::Quit, _) => return Err(SendError::WrongState),
+                Pending::Status(earlier, _) if !goes_alone(earlier) => {}
+                Pending::Block(_) => {}
+                Pending::Greeting | Pending::Status(..) | Pending::Auth(_) => {
+                    return Err(SendError::Busy);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -398,7 +471,12 @@ impl Client {
     /// base64 or is over the limit.
     pub fn auth_response(&mut self, line: &str) -> Result<(), SendError> {
         let limit = self.config.limits.auth_line;
-        let Pending::Auth(auth) = &mut self.pending else {
+        // `AUTH` goes alone, so it is at the front.
+        let Some(Outstanding {
+            pending: Pending::Auth(auth),
+            from,
+        }) = self.queue.front_mut()
+        else {
             return Err(SendError::WrongState);
         };
         if !auth.awaiting_caller {
@@ -409,6 +487,7 @@ impl Client {
             return Err(CommandError::TooLong.into());
         }
         auth.awaiting_caller = false;
+        *from = self.received;
         self.output.extend_from_slice(line.as_bytes());
         self.output.extend_from_slice(b"\r\n");
         Ok(())
@@ -420,10 +499,14 @@ impl Client {
     ///
     /// [`SendError::WrongState`] without an unanswered challenge.
     pub fn auth_cancel(&mut self) -> Result<(), SendError> {
-        match &mut self.pending {
-            Pending::Auth(auth) if auth.awaiting_caller => {
+        match self.queue.front_mut() {
+            Some(Outstanding {
+                pending: Pending::Auth(auth),
+                from,
+            }) if auth.awaiting_caller => {
                 auth.awaiting_caller = false;
                 auth.cancelled = true;
+                *from = self.received;
                 self.output.extend_from_slice(b"*\r\n");
                 Ok(())
             }
@@ -488,7 +571,7 @@ impl Client {
     fn fail(&mut self, e: ProtocolError) -> ProtocolError {
         self.failed = Some(e);
         self.state = State::Failed;
-        self.pending = Pending::Idle;
+        self.queue.clear();
         self.input = LineBuffer::new();
         self.output = Vec::new();
         e
@@ -503,16 +586,22 @@ impl Client {
                     Err(ProtocolError::PlaintextAfterStls)
                 };
             }
-            let limit = match &self.pending {
-                Pending::Block(Block::Message) => self.config.limits.data_line,
-                Pending::Auth(_) => self.config.limits.auth_line.max(REPLY_LIMIT),
+            let limit = match self.queue.front().map(|o| &o.pending) {
+                Some(Pending::Block(Block::Message)) => self.config.limits.data_line,
+                Some(Pending::Auth(_)) => self.config.limits.auth_line.max(REPLY_LIMIT),
                 _ => REPLY_LIMIT,
             };
+            let start = self.received.saturating_sub(self.input.len() as u64);
             let Some(line) = self.input.next_line(limit)? else {
                 return Ok(None);
             };
-            let event = match mem::replace(&mut self.pending, Pending::Idle) {
-                Pending::Idle => return Err(ProtocolError::Unsolicited),
+            let Some(Outstanding { pending, from }) = self.queue.pop_front() else {
+                return Err(ProtocolError::Unsolicited);
+            };
+            if start < from {
+                return Err(ProtocolError::Unsolicited);
+            }
+            let event = match pending {
                 Pending::Greeting => Some(self.greeting(&line)?),
                 Pending::Status(verb, asked) => self.status(verb, asked, &line)?,
                 Pending::Block(block) => self.block(block, &line)?,
@@ -557,7 +646,7 @@ impl Client {
             (Verb::Capa, _) => return Ok(self.collect(Block::Capa(Vec::new()))),
             (Verb::Lang, None) => return Ok(self.collect(Block::Lang(Vec::new()))),
             (Verb::Retr | Verb::Top, _) => {
-                self.pending = Pending::Block(Block::Message);
+                self.resume(Pending::Block(Block::Message));
                 Event::MessageStart(reply)
             }
             (Verb::Stat, _) => Event::Stat(Stat::parse(&reply.text)?),
@@ -596,8 +685,13 @@ impl Client {
         Ok(Some(event))
     }
 
+    /// The answer at the front goes on.
+    fn resume(&mut self, pending: Pending) {
+        self.queue.push_front(Outstanding { pending, from: 0 });
+    }
+
     fn collect(&mut self, block: Block) -> Option<Event> {
-        self.pending = Pending::Block(block);
+        self.resume(Pending::Block(block));
         None
     }
 
@@ -650,7 +744,7 @@ impl Client {
                 Some(Event::MessageData(data))
             }
         };
-        self.pending = Pending::Block(block);
+        self.resume(Pending::Block(block));
         Ok(event)
     }
 
@@ -719,7 +813,16 @@ impl Client {
             }
             Err(_) => return Err(ProtocolError::BadReply),
         };
-        self.pending = Pending::Auth(auth);
+        // What this side just wrote cannot have been answered yet.
+        let from = if auth.awaiting_caller {
+            0
+        } else {
+            self.received
+        };
+        self.queue.push_front(Outstanding {
+            pending: Pending::Auth(auth),
+            from,
+        });
         Ok(event)
     }
 }
