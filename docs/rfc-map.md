@@ -12,7 +12,8 @@ Read from the `primarysource` RFC collection on 2026-12-12 with `rfc_info`, `rfc
 | 2595 | Using TLS with IMAP, POP3 and ACAP | Proposed Standard | updated by 4616, 7817, 8314 | 0 verified, 2 held (§2.4 wildcards, a typo). §2, §4 read; §9 searched only | STLS, discarding capabilities, refusing clear-text login | M1 |
 | 8314 | Cleartext Considered Obsolete | Proposed Standard | updates 1939, 2595 and others; updated by 8997 | 1 reported (§7.3, SMTP port history; does not matter). §3, §4.1, §4.2 read | Implicit TLS for POP on port 995; cleartext being retired | M1, M3 |
 | 3206 | The SYS and AUTH POP Response Codes | Proposed Standard | none | none. §1 to §8 read | SYS/TEMP, SYS/PERM, AUTH, AUTH-RESP-CODE | M1 |
-| 6856 | POP3 Support for UTF-8 | Proposed Standard | obsoletes 5721 | none. §1 to §7 read | UTF8 and LANG commands and capabilities, the UTF8 response code, no STLS after UTF8, SASLprep | M1, M2 |
+| 6856 | POP3 Support for UTF-8 | Proposed Standard | obsoletes 5721 | none. §1 to §7 read | UTF8 and LANG commands and capabilities, the UTF8 response code, no STLS after UTF8, SASLprep | M1, M2, M3 |
+| 4647 | Matching of Language Tags (BCP 47) | Best Current Practice | none | 1 verified (a section number). §2.1, §3.3.1 read | the syntax of a language range and basic filtering | M3 |
 | 1957 | Some Observations on Implementations of POP3 | Informational | updates 1939 | none. Read | a status indicator may have no space after it | M1 |
 | 6186 | SRV Records for Locating Email Services | Proposed Standard | updates 1939; updated by 8314, 8553 | searched only | out of scope | |
 | 7817 | TLS Server Identity Check for Email Protocols | Proposed Standard | updates 2595 | info only, text not read | a TLS driver's certificate check | M3 |

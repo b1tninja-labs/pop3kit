@@ -14,12 +14,6 @@ fn utf8_saslprep() {
 }
 
 #[test]
-#[ignore = "pop3.utf8.lang-server"]
-fn server_lang() {
-    unimplemented!()
-}
-
-#[test]
 #[ignore = "pop3.tls.driver"]
 fn tls_driver() {
     unimplemented!()

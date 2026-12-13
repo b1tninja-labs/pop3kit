@@ -44,6 +44,8 @@ come from `mxkit-core`, the SASL mechanisms from `mxkit-sasl`.
   caller allows them, and the server does not announce those mechanisms in clear text.
 - **Secrets.** Passwords and exchange lines are `Secret`, hidden from `Debug`; the sessions' `Debug` leaves the
   buffers out; errors carry no input. Nothing is wiped from memory.
+- **Languages.** The server holds no catalogue: each `Language` comes with the caller's translations of the server's
+  fixed texts, the rest stay English, and ranges are matched by basic filtering.
 - **Server.** It answers the transaction commands itself and asks the caller about logins, TLS and streamed messages.
   A message held in memory is written whole into the output buffer, once for each pipelined `RETR`, which is enough for
   a test peer. A streamed one is written as its lines are given, and nothing else is read meanwhile. Its size is
@@ -59,4 +61,5 @@ come from `mxkit-core`, the SASL mechanisms from `mxkit-sasl`.
 
 ## Ladder
 
-`ROADMAP.md` has the milestones M1 to M4; M1 is built.
+`ROADMAP.md` has the milestones M1 to M4; M1 is built, and of M2 and M3 SASL, pipelining, streaming and `LANG`. APOP
+digests, SASLprep, the TLS driver and interoperation are open.

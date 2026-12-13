@@ -14,6 +14,7 @@ use crate::command::{
     ApopDigest, COMMAND_LIMIT, Command, CommandError, Secret, Verb, sends_reusable_secret,
 };
 use crate::error::ProtocolError;
+use crate::language::Language;
 use crate::limits::Limits;
 use crate::listing::{Capability, ScanListing, Stat, UidListing};
 use crate::response::{Continuation, Reply, ReplyError, apop_timestamp};
@@ -149,6 +150,9 @@ pub struct ServerConfig {
     pub sasl: Vec<String>,
     /// Announce `UTF8 USER` and accept the `UTF8` command (RFC 6856 section 2).
     pub utf8: bool,
+    /// The languages `LANG` offers (RFC 6856 section 3); with none it is neither announced nor accepted. Until a
+    /// client chooses one, the server's texts are in English.
+    pub languages: Vec<Language>,
     /// Bounds on what the client may send.
     pub limits: Limits,
 }
@@ -297,6 +301,8 @@ pub struct Server {
     waiting: Waiting,
     user: Option<String>,
     utf8: bool,
+    /// The language chosen, as an index into the configured ones.
+    language: Option<usize>,
     errors: usize,
     /// What ended the session.
     failed: Option<ServerError>,
@@ -333,6 +339,7 @@ impl Server {
             waiting: Waiting::Command,
             user: None,
             utf8: false,
+            language: None,
             errors: 0,
             failed: None,
         };
@@ -344,6 +351,16 @@ impl Server {
     #[must_use]
     pub fn messages(&self) -> Vec<&Message> {
         self.maildrop.iter().map(|(m, _)| m).collect()
+    }
+
+    /// The tag of the language the client chose with `LANG`.
+    #[must_use]
+    pub fn language(&self) -> Option<&str> {
+        self.chosen().map(Language::tag)
+    }
+
+    fn chosen(&self) -> Option<&Language> {
+        self.language.and_then(|i| self.config.languages.get(i))
     }
 
     /// Give the session octets from the transport.
@@ -574,6 +591,7 @@ impl Server {
         }
         self.phase = Phase::Authorization;
         self.config.tls_active = true;
+        self.language = None;
         Ok(())
     }
 
@@ -588,12 +606,26 @@ impl Server {
         debug_assert!(written.is_ok());
     }
 
+    /// One of the server's own texts in the chosen language, behind its response code if it has one.
+    fn localized(&self, text: &str) -> String {
+        let at = match text.find("] ") {
+            Some(end) if text.starts_with('[') => end + 2,
+            _ => 0,
+        };
+        let (code, english) = text.split_at(at);
+        let mut out = String::from(code);
+        out.push_str(self.chosen().map_or(english, |l| l.text(english)));
+        out
+    }
+
     fn ok(&mut self, text: &str) {
+        let text = self.localized(text);
         self.reply(&Reply::success(text));
     }
 
     fn err(&mut self, text: &str) {
         self.errors += 1;
+        let text = self.localized(text);
         self.reply(&Reply::failure(text));
     }
 
@@ -642,11 +674,10 @@ impl Server {
         };
         let authorization = self.phase == Phase::Authorization;
         let allowed = match command.verb() {
-            Verb::Quit | Verb::Capa => true,
+            Verb::Quit | Verb::Capa | Verb::Lang => true,
             Verb::User | Verb::Pass | Verb::Apop | Verb::Auth | Verb::Stls | Verb::Utf8 => {
                 authorization
             }
-            Verb::Lang => false,
             _ => !authorization,
         };
         if !allowed {
@@ -692,9 +723,37 @@ impl Server {
             Command::User(_) | Command::Apop { .. } | Command::Stls | Command::Utf8 => {
                 self.err("command not available");
             }
+            Command::Lang(range) => self.lang(range.as_deref()),
             command => return Ok(self.transaction(&command)),
         }
         Ok(None)
+    }
+
+    fn lang(&mut self, range: Option<&str>) {
+        if self.config.languages.is_empty() {
+            self.err("command not available");
+            return;
+        }
+        let Some(range) = range else {
+            let lines: Vec<Vec<u8>> = self
+                .config
+                .languages
+                .iter()
+                .map(Language::listing)
+                .collect();
+            self.listing("language listing follows", lines);
+            return;
+        };
+        let Some(found) = Language::matching(&self.config.languages, range) else {
+            self.err("no such language");
+            return;
+        };
+        self.language = Some(found);
+        // The tag selected, then text in that language (RFC 6856 section 3.2).
+        let mut text = String::from(self.config.languages[found].tag());
+        text.push(' ');
+        text.push_str(&self.localized("language selected"));
+        self.reply(&Reply::success(text));
     }
 
     fn auth(
@@ -768,6 +827,9 @@ impl Server {
         }
         if self.config.utf8 {
             list.push(Capability::new("UTF8", &["USER"]));
+        }
+        if !self.config.languages.is_empty() {
+            list.push(Capability::new("LANG", &[]));
         }
         // A mechanism name that cannot be written drops its whole line.
         let lines: Vec<Vec<u8>> = list.iter().filter_map(|c| c.encode().ok()).collect();

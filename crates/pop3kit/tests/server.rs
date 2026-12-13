@@ -6,8 +6,8 @@ use pop3kit::sasl::{
     ScramServer,
 };
 use pop3kit::{
-    Client, ClientConfig, Command, Event, Limits, Message, ProtocolError, Request, Secret, Server,
-    ServerConfig, ServerError, SourceError, State,
+    Client, ClientConfig, Command, Event, Language, LanguageError, Limits, Message, ProtocolError,
+    Request, Secret, Server, ServerConfig, ServerError, SourceError, State,
 };
 
 const FIRST: &str = "Subject: one\r\n\r\n.dot\r\nline two\r\nline three\r\n";
@@ -373,6 +373,8 @@ fn garbage_never_panics_the_server() {
         "=",
         "*",
         "UTF8",
+        "LANG ",
+        "es",
         "99999999999",
     ];
     let mut x: u64 = 0x2545_f491_4f6c_dd1d;
@@ -383,6 +385,7 @@ fn garbage_never_panics_the_server() {
                 utf8: true,
                 sasl: vec!["X".into()],
                 apop_timestamp: Some("<1@h>".into()),
+                languages: languages(),
                 ..cleartext()
             },
             vec![Message::streamed(12, "s").unwrap()],
@@ -730,4 +733,175 @@ fn a_streamed_non_ascii_message_needs_utf8_mode() {
     server.message_line(line.as_bytes()).unwrap();
     server.message_end().unwrap();
     assert!(output(&mut server).ends_with(&format!("{line}.\r\n")));
+}
+
+fn languages() -> Vec<Language> {
+    let spanish = Language::new("es", "Espa\u{f1}ol")
+        .unwrap()
+        .translate("language selected", "Idioma cambiado")
+        .unwrap()
+        .translate("no such message", "no existe el mensaje")
+        .unwrap()
+        .translate("no such language", "idioma desconocido")
+        .unwrap()
+        .translate("message needs UTF-8 mode", "el mensaje necesita UTF-8")
+        .unwrap()
+        .translate("signing off", "adi\u{f3}s")
+        .unwrap();
+    vec![
+        spanish,
+        Language::new("en", "English").unwrap(),
+        Language::new("en-boont", "English Boontling dialect").unwrap(),
+        Language::new("de-DE", "").unwrap(),
+    ]
+}
+
+#[test]
+fn server_lang() {
+    let message = Message::new("Subject: \u{e9}\r\n\r\n", "u").unwrap();
+    let mut server = Server::new(
+        ServerConfig {
+            languages: languages(),
+            ..cleartext()
+        },
+        vec![message],
+    );
+    let _ = server.take_output();
+    let mut say = |line: &str| {
+        send(&mut server, &format!("{line}\r\n")).unwrap();
+        (output(&mut server), server.language().map(String::from))
+    };
+    let selected = |tag: &str| Some(String::from(tag));
+
+    assert!(say("CAPA").0.contains("\r\nLANG\r\n"));
+    assert_eq!(
+        say("LANG").0,
+        "+OK language listing follows\r\nes Espa\u{f1}ol\r\nen English\r\n\
+         en-boont English Boontling dialect\r\nde-DE\r\n.\r\n"
+    );
+    // Before and after logging in.
+    assert_eq!(
+        say("LANG ES"),
+        ("+OK es Idioma cambiado\r\n".into(), selected("es"))
+    );
+    // A refusal keeps the language, and does not repeat what was asked for.
+    assert_eq!(
+        say("LANG uga"),
+        ("-ERR idioma desconocido\r\n".into(), selected("es"))
+    );
+    say("USER a");
+    send(&mut server, "PASS b\r\n").unwrap();
+    server.accept().unwrap();
+    let _ = server.take_output();
+    let mut say = |line: &str| {
+        send(&mut server, &format!("{line}\r\n")).unwrap();
+        (output(&mut server), server.language().map(String::from))
+    };
+    assert_eq!(say("DELE 7").0, "-ERR no existe el mensaje\r\n");
+    // A response code stays in front of the translation.
+    assert_eq!(say("RETR 1").0, "-ERR [UTF8] el mensaje necesita UTF-8\r\n");
+    // No translation: English.
+    assert_eq!(say("NOOP x").0, "-ERR syntax error\r\n");
+
+    // Basic filtering: the equal tag, else the first it is a prefix of, up to a `-`.
+    assert_eq!(say("LANG en").1, selected("en"));
+    assert_eq!(say("LANG en-Boont").1, selected("en-boont"));
+    assert_eq!(
+        say("LANG de"),
+        ("+OK de-DE language selected\r\n".into(), selected("de-DE"))
+    );
+    for range in ["d", "de-D", "de-DE-1996", "en-", "-"] {
+        assert!(
+            say(&format!("LANG {range}")).0.starts_with("-ERR "),
+            "{range}"
+        );
+    }
+    assert_eq!(say("LANG *").1, selected("es"));
+    assert_eq!(say("QUIT").0, "+OK adi\u{f3}s\r\n");
+}
+
+#[test]
+fn lang_needs_languages_and_is_forgotten_at_stls() {
+    let mut none = server(cleartext());
+    send(&mut none, "CAPA\r\n").unwrap();
+    assert!(!output(&mut none).contains("LANG"));
+    send(&mut none, "LANG\r\n").unwrap();
+    assert!(output(&mut none).starts_with("-ERR "));
+
+    let mut secured = server(ServerConfig {
+        stls: true,
+        languages: languages(),
+        ..ServerConfig::default()
+    });
+    send(&mut secured, "LANG es\r\n").unwrap();
+    assert_eq!(send(&mut secured, "STLS\r\n"), Ok(Some(Request::StartTls)));
+    secured.tls_established().unwrap();
+    assert_eq!(secured.language(), None);
+}
+
+#[test]
+fn hostile_lang_commands_are_bounded() {
+    let config = ServerConfig {
+        languages: languages(),
+        limits: Limits {
+            errors: 3,
+            ..Limits::default()
+        },
+        ..ServerConfig::default()
+    };
+    let mut guessing = server(config.clone());
+    assert_eq!(
+        send(&mut guessing, &"LANG xx\r\n".repeat(100)),
+        Err(ServerError::Protocol(ProtocolError::TooMany))
+    );
+    assert_eq!(output(&mut guessing).lines().count(), 4);
+
+    let mut long = server(config);
+    assert!(matches!(
+        send(&mut long, &format!("LANG {}\r\n", "a".repeat(300))),
+        Err(ServerError::Protocol(ProtocolError::Line(_)))
+    ));
+}
+
+#[test]
+fn a_language_that_cannot_be_sent_is_refused() {
+    for tag in ["", "e n", "en-", "1a", "abcdefghi", "*", "en\r\n"] {
+        assert_eq!(Language::new(tag, ""), Err(LanguageError::Tag), "{tag:?}");
+    }
+    assert_eq!(Language::new("en", "a\r\n.\r\n"), Err(LanguageError::Text));
+    let english = Language::new("en", "").unwrap();
+    for bad in ["a\nb", "[AUTH] a", &"x".repeat(401)] {
+        assert_eq!(
+            english.clone().translate("send PASS", bad),
+            Err(LanguageError::Text)
+        );
+    }
+    assert_eq!(
+        english.translate("no such text", "x"),
+        Err(LanguageError::UnknownText)
+    );
+}
+
+#[test]
+fn a_client_lists_and_chooses_a_language() {
+    let mut server = Server::new(
+        ServerConfig {
+            languages: languages(),
+            ..ServerConfig::default()
+        },
+        maildrop(),
+    );
+    let mut client = Client::new(ClientConfig::default());
+    exchange(&mut client, &mut server, 1);
+    client.send(Command::Lang(None)).unwrap();
+    let events = exchange(&mut client, &mut server, 1);
+    assert!(
+        matches!(&events[..], [Event::Languages(lines)] if lines[0] == "es Espa\u{f1}ol".as_bytes()),
+        "{events:?}"
+    );
+    client.send(Command::Lang(Some("es".into()))).unwrap();
+    assert!(matches!(
+        exchange(&mut client, &mut server, 1)[..],
+        [Event::Ok(..)]
+    ));
 }
