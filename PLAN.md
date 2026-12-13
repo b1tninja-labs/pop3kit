@@ -11,7 +11,7 @@ third-party stack.
 
 One crate, `pop3kit`: `no_std` + `alloc`, `unsafe` forbidden, no third-party dependency, no I/O. The caller moves
 octets and supplies TLS, digests, timestamps and the decision who may log in. Line framing, dot-stuffing and base64
-come from `mxkit-core`.
+come from `mxkit-core`, the SASL mechanisms from `mxkit-sasl`.
 
 | Module | Holds |
 |---|---|
@@ -31,9 +31,12 @@ come from `mxkit-core`.
   reports the handshake, is fatal. After the handshake the capabilities are dropped. The server does the same for
   commands behind `STLS`. The APOP timestamp is kept, since no second greeting is sent; it crossed the network in
   clear text.
-- **AUTH.** The exchange is opaque base64 lines. Mechanisms belong to `mxkit-sasl`; wiring them is a later row. A
-  SASL security layer is not implemented, so a caller must not negotiate one.
-- **Clear text.** Password commands are refused without TLS unless the caller allows them.
+- **AUTH.** On the wire the exchange is opaque base64 lines. `Client::authenticate` hands them to a mechanism of
+  `mxkit-sasl` and asks it again at `+OK`; `Client::send` leaves them to the caller. POP3 sends no data with success, so
+  a mechanism's last message is a challenge answered with an empty line. The server peer leaves the mechanism to its
+  caller. A SASL security layer is not implemented, so a caller must not negotiate one.
+- **Clear text.** Password commands, and `AUTH` with PLAIN, LOGIN or OAUTHBEARER, are refused without TLS unless the
+  caller allows them, and the server does not announce those mechanisms in clear text.
 - **Secrets.** Passwords and exchange lines are `Secret`, hidden from `Debug`; the sessions' `Debug` leaves the
   buffers out; errors carry no input. Nothing is wiped from memory.
 - **Server.** It answers the transaction commands itself and asks the caller only about logins and TLS. It writes a

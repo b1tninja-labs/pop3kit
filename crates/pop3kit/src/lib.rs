@@ -33,7 +33,13 @@ mod listing;
 mod response;
 mod server;
 
+/// The service name of POP3's SASL profile (RFC 5034 section 4), for a mechanism that takes one. None of the
+/// mechanisms in `mxkit_sasl` puts it on the wire.
+pub const SASL_SERVICE_NAME: &str = "pop";
+
 pub use mxkit_core::LineError;
+/// The SASL mechanisms [`Client::authenticate`] drives.
+pub use mxkit_sasl as sasl;
 
 pub use client::{Client, ClientConfig, Event, SendError, State};
 pub use command::{ApopDigest, COMMAND_LIMIT, Command, CommandError, Secret, Verb};

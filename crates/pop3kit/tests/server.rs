@@ -1,5 +1,10 @@
 //! The server engine alone, and a client talking to it.
 
+use mxkit_core::base64;
+use pop3kit::sasl::{
+    PlainClient, PlainRequest, ScramClient, ScramCredentials, ScramHash, ScramMechanism,
+    ScramServer,
+};
 use pop3kit::{
     Client, ClientConfig, Command, Event, Limits, Message, ProtocolError, Request, Secret, Server,
     ServerConfig, ServerError, State,
@@ -393,5 +398,120 @@ fn garbage_never_panics_the_server() {
                 };
             }
         }
+    }
+}
+
+/// Run a client's mechanism against the server peer, which runs `serve` for each request of the exchange.
+fn authenticated(
+    client: &mut Client,
+    server: &mut Server,
+    mut serve: impl FnMut(&mut Server, Request),
+) {
+    for _ in 0..8 {
+        server.receive(&client.take_output());
+        if let Some(request) = server.poll().unwrap() {
+            serve(server, request);
+        }
+        client.receive(&server.take_output());
+        while let Some(event) = client.poll().unwrap() {
+            if matches!(event, Event::Authenticated(_)) {
+                return;
+            }
+            assert!(matches!(event, Event::Greeting { .. }), "{event:?}");
+        }
+    }
+    panic!("not authenticated");
+}
+
+fn greeted_pair(mechanism: &str) -> (Client, Server) {
+    let mut server = Server::new(
+        ServerConfig {
+            tls_active: true,
+            sasl: vec![mechanism.into()],
+            ..ServerConfig::default()
+        },
+        maildrop(),
+    );
+    let mut client = Client::new(ClientConfig {
+        tls_active: true,
+        ..ClientConfig::default()
+    });
+    client.receive(&server.take_output());
+    client.poll().unwrap();
+    (client, server)
+}
+
+#[test]
+fn sasl_mechanisms_run_between_the_peers() {
+    let decoded = |line: &Secret| base64::decode(line.expose()).unwrap();
+
+    let (mut client, mut server) = greeted_pair("PLAIN");
+    client
+        .authenticate(PlainClient::new("", "test", "test").unwrap())
+        .unwrap();
+    authenticated(&mut client, &mut server, |server, request| match request {
+        Request::Auth { initial: None, .. } => server.challenge("").unwrap(),
+        Request::AuthResponse(response) => {
+            let plain = PlainRequest::parse(&decoded(&response)).unwrap();
+            assert_eq!(
+                (plain.authcid.as_str(), plain.password.as_bytes()),
+                ("test", &b"test"[..])
+            );
+            server.accept().unwrap();
+        }
+        other => panic!("{other:?}"),
+    });
+
+    let (mut client, mut server) = greeted_pair("SCRAM-SHA-256");
+    let nonce = "clientnonce-for-a-test";
+    client
+        .authenticate(ScramClient::new(ScramHash::Sha256, "test", "test", nonce).unwrap())
+        .unwrap();
+    let credentials =
+        ScramCredentials::derive(ScramHash::Sha256, "test", b"test salt", 4096).unwrap();
+    let mechanism = ScramMechanism {
+        hash: ScramHash::Sha256,
+        plus: false,
+    };
+    let mut scram = ScramServer::new(mechanism, "servernonce-for-a-test").unwrap();
+    let mut step = 0;
+    authenticated(&mut client, &mut server, |server, request| {
+        step += 1;
+        match (step, request) {
+            (1, Request::Auth { initial: None, .. }) => server.challenge("").unwrap(),
+            (2, Request::AuthResponse(first)) => {
+                assert_eq!(
+                    scram.client_first(&decoded(&first)).unwrap().username,
+                    "test"
+                );
+                let message = scram.server_first(&credentials).unwrap();
+                server.challenge(&base64::encode(&message)).unwrap();
+            }
+            (3, Request::AuthResponse(last)) => {
+                let message = scram.client_final(&decoded(&last)).unwrap();
+                server.challenge(&base64::encode(&message)).unwrap();
+            }
+            (4, Request::AuthResponse(empty)) => {
+                assert_eq!(empty.expose(), b"");
+                server.accept().unwrap();
+            }
+            (step, other) => panic!("step {step}: {other:?}"),
+        }
+    });
+    assert_eq!(client.state(), State::Transaction);
+}
+
+#[test]
+fn password_mechanisms_are_not_offered_in_clear_text() {
+    let config = ServerConfig {
+        sasl: vec!["PLAIN".into(), "OAUTHBEARER".into(), "SCRAM-SHA-256".into()],
+        ..ServerConfig::default()
+    };
+    let mut server = server(config);
+    send(&mut server, "CAPA\r\n").unwrap();
+    assert!(output(&mut server).contains("\r\nSASL SCRAM-SHA-256\r\n"));
+    for line in ["AUTH PLAIN", "AUTH OAUTHBEARER"] {
+        assert_eq!(send(&mut server, &format!("{line}\r\n")), Ok(None));
+        assert!(output(&mut server).starts_with("-ERR "), "{line}");
     }
 }

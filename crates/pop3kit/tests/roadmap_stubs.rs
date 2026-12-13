@@ -8,12 +8,6 @@ fn client_pipelining() {
 }
 
 #[test]
-#[ignore = "pop3.auth.sasl"]
-fn auth_sasl_mechanisms() {
-    unimplemented!()
-}
-
-#[test]
 #[ignore = "pop3.auth.apop-digest"]
 fn apop_digest() {
     unimplemented!()

@@ -11,6 +11,14 @@ use mxkit_core::base64;
 /// of an `AUTH` exchange.
 pub const COMMAND_LIMIT: usize = 255;
 
+/// Whether the SASL mechanism of this name sends a password or a bearer token as it is, so that it may only run
+/// under TLS (RFC 5034 section 4, RFC 7628 section 3).
+pub(crate) fn sends_reusable_secret(mechanism: &str) -> bool {
+    ["PLAIN", "LOGIN", "OAUTHBEARER"]
+        .iter()
+        .any(|m| mechanism.eq_ignore_ascii_case(m))
+}
+
 /// Octets that must not appear in a log: a password or a SASL exchange line. `Debug` hides them.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(Vec<u8>);

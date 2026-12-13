@@ -1,8 +1,12 @@
 //! The client session against scripted server octets.
 
+use mxkit_core::base64;
+use pop3kit::sasl::{
+    self, ClientMechanism, ExternalClient, OAuthBearerClient, PlainClient, ScramClient, ScramHash,
+};
 use pop3kit::{
     ApopDigest, Client, ClientConfig, Command, CommandError, Event, Limits, LineError,
-    ProtocolError, ScanListing, Secret, SendError, State, Verb,
+    ProtocolError, SASL_SERVICE_NAME, ScanListing, Secret, SendError, State, Verb,
 };
 
 fn tls() -> ClientConfig {
@@ -685,4 +689,243 @@ fn garbage_never_panics() {
         while let Ok(Some(_)) = client.poll() {}
         let _ = client.eof();
     }
+}
+
+// The exchange of RFC 7677 section 3, whose password is in the specification.
+const NONCE: &str = "rOprNGfwEbeRWgbNEkqO";
+const CLIENT_FIRST: &str = "n,,n=user,r=rOprNGfwEbeRWgbNEkqO";
+const SERVER_FIRST: &str =
+    "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+const CLIENT_FINAL: &str = "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
+const SERVER_FINAL: &str = "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=";
+
+fn scram() -> ScramClient {
+    ScramClient::new(ScramHash::Sha256, "user", "pencil", NONCE).unwrap()
+}
+
+fn line(message: &str) -> String {
+    format!("{}\r\n", base64::encode(message.as_bytes()))
+}
+
+fn challenge(message: &str) -> String {
+    format!("+ {}", line(message))
+}
+
+/// A SCRAM client that has sent its final message.
+fn scram_waiting() -> Client {
+    let mut client = greeted(ClientConfig::default());
+    capa(&mut client, "SASL SCRAM-SHA-256\r\n");
+    client.authenticate(scram()).unwrap();
+    assert_eq!(
+        sent(&mut client),
+        format!("AUTH SCRAM-SHA-256 {}", line(CLIENT_FIRST))
+    );
+    client.receive(challenge(SERVER_FIRST).as_bytes());
+    assert_eq!(client.poll(), Ok(None));
+    assert_eq!(sent(&mut client), line(CLIENT_FINAL));
+    client
+}
+
+#[test]
+fn auth_sasl_mechanisms() {
+    assert_eq!(SASL_SERVICE_NAME, "pop");
+
+    // SCRAM does not show the password, so it runs without TLS. The server's final message is a challenge with an
+    // empty answer, since POP3 sends no data with success.
+    let mut client = scram_waiting();
+    client.receive(challenge(SERVER_FINAL).as_bytes());
+    assert_eq!(client.poll(), Ok(None));
+    assert_eq!(sent(&mut client), "\r\n");
+    assert!(matches!(
+        feed(&mut client, "+OK\r\n"),
+        Event::Authenticated(_)
+    ));
+    assert_eq!(client.state(), State::Transaction);
+
+    // PLAIN, with the initial response on the line and after an empty challenge.
+    let mut client = greeted(tls());
+    capa(&mut client, "SASL PLAIN\r\n");
+    client
+        .authenticate(PlainClient::new("", "test", "test").unwrap())
+        .unwrap();
+    assert_eq!(sent(&mut client), "AUTH PLAIN AHRlc3QAdGVzdA==\r\n");
+    assert!(matches!(
+        feed(&mut client, "+OK\r\n"),
+        Event::Authenticated(_)
+    ));
+    let mut client = greeted(tls());
+    client
+        .authenticate(PlainClient::new("", "test", "test").unwrap())
+        .unwrap();
+    assert_eq!(sent(&mut client), "AUTH PLAIN\r\n");
+    client.receive(b"+ \r\n");
+    assert_eq!(client.poll(), Ok(None));
+    assert_eq!(sent(&mut client), "AHRlc3QAdGVzdA==\r\n");
+
+    // EXTERNAL with no identity is an empty response, written `=`.
+    let mut client = greeted(tls());
+    capa(&mut client, "SASL EXTERNAL\r\n");
+    client
+        .authenticate(ExternalClient::new("").unwrap())
+        .unwrap();
+    assert_eq!(sent(&mut client), "AUTH EXTERNAL =\r\n");
+}
+
+#[test]
+fn sasl_passwords_and_tokens_are_refused_without_tls() {
+    let mut client = greeted(ClientConfig::default());
+    assert_eq!(
+        client.authenticate(PlainClient::new("", "test", "test").unwrap()),
+        Err(SendError::CleartextRefused)
+    );
+    let oauth = OAuthBearerClient::new("token", "", None).unwrap();
+    assert_eq!(client.authenticate(oauth), Err(SendError::CleartextRefused));
+    assert_eq!(
+        client.send(auth("oauthbearer", None)),
+        Err(SendError::CleartextRefused)
+    );
+    assert_eq!(client.take_output(), b"");
+
+    let mut used = PlainClient::new("", "test", "test").unwrap();
+    used.initial_response().unwrap();
+    assert!(matches!(
+        greeted(tls()).authenticate(used),
+        Err(SendError::Sasl(_))
+    ));
+}
+
+#[test]
+fn sasl_server_that_does_not_prove_itself_is_refused() {
+    // Success without the server's signature: the server believes in a session the client must not use.
+    let mut client = scram_waiting();
+    client.receive(b"+OK\r\n");
+    assert_eq!(
+        client.poll(),
+        Err(ProtocolError::Sasl(sasl::Error::ServerSignature))
+    );
+    assert_eq!(client.state(), State::Failed);
+
+    // A wrong signature cancels the exchange, and a `+OK` to the cancellation is not believed either.
+    let wrong = challenge("v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+    let mut client = scram_waiting();
+    assert_eq!(
+        feed(&mut client, &wrong),
+        Event::SaslFailed(sasl::Error::ServerSignature)
+    );
+    assert_eq!(sent(&mut client), "*\r\n");
+    client.receive(b"+OK\r\n");
+    assert_eq!(client.poll(), Err(ProtocolError::Unsolicited));
+
+    let mut client = scram_waiting();
+    feed(&mut client, &wrong);
+    assert!(matches!(
+        feed(&mut client, "-ERR cancelled\r\n"),
+        Event::Refused(Some(Verb::Auth), _)
+    ));
+    assert_eq!(client.state(), State::Authorization);
+
+    // An iteration count that would keep the client computing.
+    let mut client = greeted(tls());
+    client.authenticate(scram()).unwrap();
+    client.receive(b"+ \r\n");
+    assert_eq!(client.poll(), Ok(None));
+    client.take_output().clear();
+    let slow = SERVER_FIRST.replace("i=4096", "i=4000000000");
+    assert_eq!(
+        feed(&mut client, &challenge(&slow)),
+        Event::SaslFailed(sasl::Error::Iterations)
+    );
+    assert_eq!(sent(&mut client), "*\r\n");
+}
+
+#[test]
+fn sasl_oauth_error_result_is_acknowledged_and_never_a_success() {
+    let oauth = || OAuthBearerClient::new("token", "", None).unwrap();
+    let mut client = greeted(tls());
+    client.authenticate(oauth()).unwrap();
+    client.receive(b"+ \r\n");
+    assert_eq!(client.poll(), Ok(None));
+    client.take_output().clear();
+    client.receive(challenge("{\"status\":\"invalid_token\"}").as_bytes());
+    assert_eq!(client.poll(), Ok(None));
+    assert_eq!(sent(&mut client), "AQ==\r\n");
+    client.receive(b"+OK\r\n");
+    assert_eq!(
+        client.poll(),
+        Err(ProtocolError::Sasl(sasl::Error::Rejected))
+    );
+}
+
+/// A mechanism that never stops answering.
+struct Chatty(usize);
+
+impl ClientMechanism for Chatty {
+    fn name(&self) -> &'static str {
+        "X-CHATTY"
+    }
+
+    fn initial_response(&mut self) -> Result<Option<sasl::Secret>, sasl::Error> {
+        Ok(None)
+    }
+
+    fn respond(&mut self, _: &[u8]) -> Result<sasl::Secret, sasl::Error> {
+        let mut source = PlainClient::new("", "u", &"p".repeat(self.0))?;
+        source.initial_response().map(Option::unwrap)
+    }
+
+    fn success(&mut self, _: Option<&[u8]>) -> Result<(), sasl::Error> {
+        Ok(())
+    }
+}
+
+#[test]
+fn sasl_challenges_and_responses_are_bounded() {
+    let config = ClientConfig {
+        limits: Limits {
+            auth_rounds: 3,
+            auth_line: 600,
+            ..Limits::default()
+        },
+        ..tls()
+    };
+    // Challenges without end.
+    let mut client = greeted(config);
+    client.authenticate(Chatty(1)).unwrap();
+    client.receive(b"+ \r\n");
+    for _ in 0..3 {
+        assert_eq!(client.poll(), Ok(None));
+        client.take_output().clear();
+        client.receive(b"+ \r\n");
+    }
+    assert_eq!(client.poll(), Err(ProtocolError::TooMany));
+
+    // One challenge without end.
+    let mut client = greeted(config);
+    client.authenticate(Chatty(1)).unwrap();
+    client.receive(b"+ ");
+    client.receive(&[b'A'; 600]);
+    assert!(matches!(client.poll(), Err(ProtocolError::Line(_))));
+
+    // A response over the limit is not sent.
+    let mut client = greeted(config);
+    client.authenticate(Chatty(600)).unwrap();
+    client.take_output().clear();
+    assert_eq!(
+        feed(&mut client, "+ \r\n"),
+        Event::SaslFailed(sasl::Error::TooLong("response"))
+    );
+    assert_eq!(sent(&mut client), "*\r\n");
+}
+
+#[test]
+fn sasl_secrets_are_not_shown() {
+    let mut client = greeted(tls());
+    client
+        .authenticate(PlainClient::new("", "test", "hunter2hunter2").unwrap())
+        .unwrap();
+    client.receive(b"+ aHVudGVyMmh1bnRlcjI=\r\n");
+    let error = client.poll().unwrap_err();
+    let shown = format!("{client:?} {error:?} {error}");
+    assert!(!shown.contains("hunter2"), "{shown}");
+    assert!(!shown.contains("aHVudGVy"), "{shown}");
 }

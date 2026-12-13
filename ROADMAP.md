@@ -63,7 +63,7 @@ path is in place; the first milestone was built alongside it.
 
 | Status | Obligation | Anchor | Test |
 |---|---|---|---|
-| [open] | `pop3.auth.sasl`: drive AUTH with the mechanisms of `mxkit-sasl`, with the service name `pop` | RFC 5034 §4 | `crates/pop3kit/tests/roadmap_stubs.rs::auth_sasl_mechanisms` |
+| [ok] | `pop3.auth.sasl`: drive AUTH with the mechanisms of `mxkit-sasl`, with the service name `pop` | RFC 5034 §4; RFC 4422 §3 | `crates/pop3kit/tests/client.rs::auth_sasl_mechanisms` |
 | [open] | `pop3.auth.apop-digest`: compute and verify the APOP digest from the timestamp and the shared secret (decision D1) | RFC 1939 §7 | `crates/pop3kit/tests/roadmap_stubs.rs::apop_digest` |
 | [open] | `pop3.utf8.saslprep`: prepare UTF-8 user names and passwords before USER, PASS and APOP (decision D2) | RFC 6856 §2.2 | `crates/pop3kit/tests/roadmap_stubs.rs::utf8_saslprep` |
 

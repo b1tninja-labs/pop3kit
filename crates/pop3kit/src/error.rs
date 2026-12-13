@@ -25,6 +25,9 @@ pub enum ProtocolError {
     PlaintextAfterStls,
     /// The connection ended inside a response.
     Truncated,
+    /// The server reported that `AUTH` succeeded and the mechanism does not accept that: for `SCRAM`, a server that
+    /// has not proved it knows the password.
+    Sasl(mxkit_sasl::Error),
 }
 
 impl fmt::Display for ProtocolError {
@@ -39,6 +42,7 @@ impl fmt::Display for ProtocolError {
             Self::TooMany => f.write_str("over a count limit"),
             Self::PlaintextAfterStls => f.write_str("clear text after STLS"),
             Self::Truncated => f.write_str("connection ended inside a response"),
+            Self::Sasl(e) => write!(f, "authentication failed: {e}"),
         }
     }
 }

@@ -10,7 +10,9 @@ use mxkit_core::LineBuffer;
 use mxkit_core::base64;
 use mxkit_core::dot;
 
-use crate::command::{ApopDigest, COMMAND_LIMIT, Command, CommandError, Secret, Verb};
+use crate::command::{
+    ApopDigest, COMMAND_LIMIT, Command, CommandError, Secret, Verb, sends_reusable_secret,
+};
 use crate::error::ProtocolError;
 use crate::limits::Limits;
 use crate::listing::{Capability, ScanListing, Stat, UidListing};
@@ -100,9 +102,12 @@ pub struct ServerConfig {
     pub stls: bool,
     /// TLS already protects the connection.
     pub tls_active: bool,
-    /// Accept `USER`, `AUTH PLAIN` and `AUTH LOGIN` without TLS. Off by default (RFC 5034 section 4).
+    /// Accept `USER`, `AUTH PLAIN`, `AUTH LOGIN` and `AUTH OAUTHBEARER` without TLS. Off by default (RFC 5034
+    /// section 4, RFC 7628 section 3). Without it those mechanisms are not announced in clear text either.
     pub allow_cleartext_auth: bool,
-    /// SASL mechanisms to announce and pass to the caller.
+    /// SASL mechanisms to announce and pass to the caller, which runs them: the server types of `mxkit_sasl` take the
+    /// decoded octets, and [`Server::challenge`] the base64 of theirs. Data a mechanism sends with success goes as a
+    /// challenge, which the client answers with an empty line (RFC 4422 section 3).
     pub sasl: Vec<String>,
     /// Announce `UTF8 USER` and accept the `UTF8` command (RFC 6856 section 2).
     pub utf8: bool,
@@ -503,9 +508,7 @@ impl Server {
             .sasl
             .iter()
             .any(|m| m.eq_ignore_ascii_case(&mechanism));
-        let cleartext =
-            mechanism.eq_ignore_ascii_case("PLAIN") || mechanism.eq_ignore_ascii_case("LOGIN");
-        if !known || (cleartext && !cleartext_ok) {
+        if !known || (sends_reusable_secret(&mechanism) && !cleartext_ok) {
             self.err("mechanism not available");
             return None;
         }
@@ -546,11 +549,18 @@ impl Server {
             Capability::new("AUTH-RESP-CODE", &[]),
             Capability::new("PIPELINING", &[]),
         ];
-        if self.config.tls_active || self.config.allow_cleartext_auth {
+        let cleartext_ok = self.config.tls_active || self.config.allow_cleartext_auth;
+        if cleartext_ok {
             list.push(Capability::new("USER", &[]));
         }
-        if !self.config.sasl.is_empty() {
-            let params: Vec<&str> = self.config.sasl.iter().map(String::as_str).collect();
+        let params: Vec<&str> = self
+            .config
+            .sasl
+            .iter()
+            .map(String::as_str)
+            .filter(|m| cleartext_ok || !sends_reusable_secret(m))
+            .collect();
+        if !params.is_empty() {
             list.push(Capability::new("SASL", &params));
         }
         if self.config.stls && !self.config.tls_active && self.phase == Phase::Authorization {

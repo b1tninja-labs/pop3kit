@@ -18,11 +18,16 @@ assert_eq!(to_send, b"CAPA\r\n");
   time. `STLS` hands the handshake to the caller and treats early clear text as an attack.
 - `Server`: a small engine over an in-memory maildrop, meant as the peer in tests.
 - `Command`, `Reply`, the listing types: the codec, usable alone.
-- `AUTH` is carried as base64 lines; SASL mechanisms are not wired in yet. `APOP` takes a digest you computed.
+- `Client::authenticate` drives `AUTH` with a mechanism of `mxkit-sasl`, re-exported as `pop3kit::sasl` (PLAIN,
+  EXTERNAL, OAUTHBEARER, SCRAM). A success the mechanism does not accept, such as a `SCRAM` server that has not proved
+  itself, ends the session. `Client::send` with `Command::Auth` still hands you the base64 challenges. The server peer
+  passes the exchange to the caller. No security layer is negotiated, and `APOP` takes a digest you computed.
 
-Password commands are refused without TLS unless you allow them.
+Password commands, and the `AUTH` mechanisms that send a password or token as it is, are refused without TLS unless
+you allow them.
 
-The crate is not published. It depends by path on `../mxkit/crates/mxkit-core`, so check out `mxkit` beside it.
+The crate is not published. It depends by path on `../mxkit/crates/mxkit-core` and `../mxkit/crates/mxkit-sasl`, which
+depends on `../cryptokit`, so check out `mxkit` and `cryptokit` beside it.
 `PLAN.md` holds the design, `ROADMAP.md` what is built and what is not, `docs/rfc-map.md` the specifications.
 
 Licensed under Apache-2.0.

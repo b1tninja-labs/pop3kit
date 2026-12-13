@@ -1,5 +1,6 @@
 //! The client session.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -8,8 +9,9 @@ use core::mem;
 use mxkit_core::LineBuffer;
 use mxkit_core::base64;
 use mxkit_core::dot::{self, DotLine};
+use mxkit_sasl::ClientMechanism;
 
-use crate::command::{COMMAND_LIMIT, Command, CommandError, Secret, Verb};
+use crate::command::{COMMAND_LIMIT, Command, CommandError, Secret, Verb, sends_reusable_secret};
 use crate::error::ProtocolError;
 use crate::limits::Limits;
 use crate::listing::{Capabilities, Capability, ScanListing, Stat, UidListing};
@@ -39,7 +41,8 @@ pub enum State {
 pub struct ClientConfig {
     /// TLS already protects the connection (Implicit TLS, RFC 8314 section 3.1).
     pub tls_active: bool,
-    /// Permit `USER`, `PASS`, `AUTH PLAIN` and `AUTH LOGIN` without TLS. Off by default (RFC 2595 section 2.3).
+    /// Permit `USER`, `PASS`, `AUTH PLAIN`, `AUTH LOGIN` and `AUTH OAUTHBEARER` without TLS. Off by default
+    /// (RFC 2595 section 2.3, RFC 7628 section 3).
     pub allow_cleartext_auth: bool,
     /// Bounds on what the server may send.
     pub limits: Limits,
@@ -85,6 +88,9 @@ pub enum Event {
     Challenge(Secret),
     /// The server's challenge was not base64. The exchange has been cancelled; its `-ERR` follows.
     BadChallenge,
+    /// The mechanism given to [`Client::authenticate`] refused the server's challenge. The exchange has been
+    /// cancelled; the server's `-ERR` follows.
+    SaslFailed(mxkit_sasl::Error),
     /// `STLS` was accepted. Perform the handshake, then call [`Client::tls_established`].
     StartTls,
 }
@@ -100,6 +106,8 @@ pub enum SendError {
     Busy,
     /// A password would cross the network in clear text.
     CleartextRefused,
+    /// The mechanism could not start an exchange.
+    Sasl(mxkit_sasl::Error),
 }
 
 impl fmt::Display for SendError {
@@ -109,6 +117,7 @@ impl fmt::Display for SendError {
             Self::WrongState => f.write_str("command not permitted in this state"),
             Self::Busy => f.write_str("a response is outstanding"),
             Self::CleartextRefused => f.write_str("refusing to send a password without TLS"),
+            Self::Sasl(e) => e.fmt(f),
         }
     }
 }
@@ -130,7 +139,12 @@ enum Block {
     Message,
 }
 
+/// A mechanism the session drives, kept `Send` and `Sync` so that [`Client`] stays both.
+type Mechanism = Box<dyn ClientMechanism + Send + Sync>;
+
 struct Auth {
+    /// The mechanism of [`Client::authenticate`]; without one the caller answers the challenges.
+    mechanism: Option<Mechanism>,
     /// An initial response held back until the server's empty challenge.
     deferred: Option<Secret>,
     rounds: usize,
@@ -280,6 +294,52 @@ impl Client {
         Ok(())
     }
 
+    /// Start `AUTH` with a mechanism of [`mxkit_sasl`], which the session then drives: the initial response is
+    /// placed as for [`send`](Self::send), each challenge is answered without an event, and `+OK` counts only if the
+    /// mechanism agrees that the exchange is complete (a `SCRAM` server has proved itself by then). The service name
+    /// of the profile is [`SASL_SERVICE_NAME`](crate::SASL_SERVICE_NAME).
+    ///
+    /// A challenge the mechanism refuses is answered `*` and reported as [`Event::SaslFailed`]; a `+OK` it refuses
+    /// ends the session with [`ProtocolError::Sasl`], since the server then believes the session is authenticated.
+    /// No security layer is negotiated.
+    ///
+    /// ```
+    /// use pop3kit::sasl::PlainClient;
+    /// use pop3kit::{Client, ClientConfig};
+    ///
+    /// let mut client = Client::new(ClientConfig { tls_active: true, ..ClientConfig::default() });
+    /// client.receive(b"+OK ready\r\n");
+    /// client.poll()?;
+    /// client.authenticate(PlainClient::new("", "test", "test").unwrap()).unwrap();
+    /// assert_eq!(client.take_output(), b"AUTH PLAIN\r\n"); // no CAPA yet, so no initial response on the line
+    /// client.receive(b"+ \r\n");
+    /// assert_eq!(client.poll()?, None);
+    /// assert_eq!(client.take_output(), b"AHRlc3QAdGVzdA==\r\n");
+    /// # Ok::<(), pop3kit::ProtocolError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`SendError`], [`SendError::Sasl`] for a mechanism that has already been used; nothing is queued.
+    pub fn authenticate(
+        &mut self,
+        mechanism: impl ClientMechanism + Send + Sync + 'static,
+    ) -> Result<(), SendError> {
+        let mut mechanism: Mechanism = Box::new(mechanism);
+        let initial = mechanism
+            .initial_response()
+            .map_err(SendError::Sasl)?
+            .map(|response| match response.as_bytes() {
+                [] => Secret::new("="),
+                octets => Secret::new(base64::encode(octets)),
+            });
+        let command = Command::Auth {
+            mechanism: mechanism.name().into(),
+            initial,
+        };
+        self.queue(command, Some(mechanism))
+    }
+
     /// Queue a command.
     ///
     /// An `AUTH` initial response is written on the command line only when `CAPA` announced `SASL` and the line
@@ -290,6 +350,10 @@ impl Client {
     ///
     /// [`SendError`]; nothing is queued.
     pub fn send(&mut self, command: Command) -> Result<(), SendError> {
+        self.queue(command, None)
+    }
+
+    fn queue(&mut self, command: Command, sasl: Option<Mechanism>) -> Result<(), SendError> {
         if !matches!(self.pending, Pending::Idle) || !self.input.is_empty() {
             return Err(SendError::Busy);
         }
@@ -307,6 +371,7 @@ impl Client {
         let pending = if let Command::Auth { mechanism, initial } = command {
             let deferred = self.encode_auth(mechanism, initial)?;
             Pending::Auth(Auth {
+                mechanism: sasl,
                 deferred,
                 rounds: 0,
                 awaiting_caller: false,
@@ -382,9 +447,7 @@ impl Client {
         }
         let cleartext = match command {
             Command::User(_) | Command::Pass(_) => true,
-            Command::Auth { mechanism, .. } => {
-                mechanism.eq_ignore_ascii_case("PLAIN") || mechanism.eq_ignore_ascii_case("LOGIN")
-            }
+            Command::Auth { mechanism, .. } => sends_reusable_secret(mechanism),
             _ => false,
         };
         if cleartext && !self.config.tls_active && !self.config.allow_cleartext_auth {
@@ -604,6 +667,9 @@ impl Client {
             if auth.cancelled || auth.deferred.is_some() {
                 return Err(ProtocolError::Unsolicited);
             }
+            if let Some(mechanism) = &mut auth.mechanism {
+                mechanism.success(None).map_err(ProtocolError::Sasl)?;
+            }
             self.state = State::Transaction;
             return Ok(Some(Event::Authenticated(reply)));
         }
@@ -626,6 +692,20 @@ impl Client {
                     }
                     self.output.extend_from_slice(b"\r\n");
                     None
+                } else if let Some(mechanism) = &mut auth.mechanism {
+                    let limit = self.config.limits.auth_line;
+                    match answer(mechanism.as_mut(), &challenge, limit) {
+                        Ok(response) => {
+                            self.output.extend_from_slice(response.expose());
+                            self.output.extend_from_slice(b"\r\n");
+                            None
+                        }
+                        Err(e) => {
+                            auth.cancelled = true;
+                            self.output.extend_from_slice(b"*\r\n");
+                            Some(Event::SaslFailed(e))
+                        }
+                    }
                 } else {
                     auth.awaiting_caller = true;
                     Some(Event::Challenge(challenge))
@@ -642,4 +722,20 @@ impl Client {
         self.pending = Pending::Auth(auth);
         Ok(event)
     }
+}
+
+/// The base64 line with which `mechanism` answers a challenge that [`Continuation::parse`] accepted.
+fn answer(
+    mechanism: &mut dyn ClientMechanism,
+    challenge: &Secret,
+    limit: usize,
+) -> Result<Secret, mxkit_sasl::Error> {
+    let challenge = base64::decode(challenge.expose())
+        .map_err(|_| mxkit_sasl::Error::Syntax("challenge is not base64"))?;
+    let response = mechanism.respond(&challenge)?;
+    let line = base64::encode(response.as_bytes());
+    if line.len() + 2 > limit {
+        return Err(mxkit_sasl::Error::TooLong("response"));
+    }
+    Ok(Secret::new(line))
 }

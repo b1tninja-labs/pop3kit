@@ -8,7 +8,7 @@ Read from the `primarysource` RFC collection on 2026-12-12 with `rfc_info`, `rfc
 |---|---|---|---|---|---|---|
 | 1939 | Post Office Protocol - Version 3 (STD 53) | Internet Standard | obsoletes 1725; updated by 1957, 2449, 6186, 8314 | 4 on file: 529 verified (§7, a unique-id is not reused while the maildrop exists; a server's duty, ours takes ids from the caller); 8627 verified (wording); 1088 held; 4852 rejected. §1 to §2 not read | commands, replies, states, byte-stuffing, listings, APOP, USER and PASS | M1 |
 | 2449 | POP3 Extension Mechanism | Proposed Standard | updates 1939; updated by 5034 | none. §3 to §8, §10 read | CAPA, initial capabilities, 255 and 512 octet limits, response codes IN-USE and LOGIN-DELAY, PIPELINING | M1, M3 |
-| 5034 | POP3 SASL Authentication Mechanism | Proposed Standard | obsoletes 1734; updates 2449 §6.3 | none. §1 to §8 read | AUTH, the `+ ` continuation, `=` and cancel, strict base64, no success data, service name `pop` | M1, M2 |
+| 5034 | POP3 SASL Authentication Mechanism | Proposed Standard | obsoletes 1734; updates 2449 §6.3 | none. §1 to §8 read | AUTH, the `+ ` continuation, `=` and cancel, strict base64, no success data, service name `pop`, no plaintext mechanism announced or permitted without TLS | M1, M2 |
 | 2595 | Using TLS with IMAP, POP3 and ACAP | Proposed Standard | updated by 4616, 7817, 8314 | 0 verified, 2 held (§2.4 wildcards, a typo). §2, §4 read; §9 searched only | STLS, discarding capabilities, refusing clear-text login | M1 |
 | 8314 | Cleartext Considered Obsolete | Proposed Standard | updates 1939, 2595 and others; updated by 8997 | 1 reported (§7.3, SMTP port history; does not matter). §3, §4.1, §4.2 read | Implicit TLS for POP on port 995; cleartext being retired | M1, M3 |
 | 3206 | The SYS and AUTH POP Response Codes | Proposed Standard | none | none. §1 to §8 read | SYS/TEMP, SYS/PERM, AUTH, AUTH-RESP-CODE | M1 |
@@ -17,7 +17,10 @@ Read from the `primarysource` RFC collection on 2026-12-12 with `rfc_info`, `rfc
 | 6186 | SRV Records for Locating Email Services | Proposed Standard | updates 1939; updated by 8314, 8553 | searched only | out of scope | |
 | 7817 | TLS Server Identity Check for Email Protocols | Proposed Standard | updates 2595 | info only, text not read | a TLS driver's certificate check | M3 |
 | 8997 | Deprecation of TLS 1.1 for Email | Proposed Standard | updates 8314 | info only, text not read | a TLS driver's versions | M3 |
-| 4616 | The PLAIN SASL Mechanism | Proposed Standard | updates 2595; updated by 8996 | 1 verified (wording). Text not read | named as cleartext; built in `mxkit-sasl` | M2 |
+| 4616 | The PLAIN SASL Mechanism | Proposed Standard | updates 2595; updated by 8996 | 1 verified (wording). §4 read | named as cleartext; built in `mxkit-sasl` | M2 |
+| 4422 | Simple Authentication and Security Layer | Proposed Standard | obsoletes 2222 | none. §3 read | the exchange `Client::authenticate` drives: empty challenge, additional data sent as a challenge, abort | M2 |
+| 5802 | SCRAM | Proposed Standard | updated by 7677, 9266 | 3 verified; 2640 on §5 (who may act as whom, a server's duty). §5 read | a client must treat a wrong or missing server signature as failure; built in `mxkit-sasl` | M2 |
+| 7628 | SASL Mechanisms for OAuth | Proposed Standard | none | 0 verified, 2 reported. §3.2.3 read, the TLS requirement of §3 and §4 searched | OAUTHBEARER needs TLS; the `%x01` reply to an error result; built in `mxkit-sasl` | M2 |
 
 ## Status of USER/PASS and APOP
 
@@ -27,8 +30,9 @@ Read from the `primarysource` RFC collection on 2026-12-12 with `rfc_info`, `rfc
 - **APOP** is also an optional command of RFC 1939 §7, announced by the greeting timestamp and deliberately without a
   capability (RFC 2449 §6). No document found here obsoletes it. It rests on MD5; RFC 6151 updates MD5's security
   considerations (info only, text not read). We carry it and do not compute it.
-- **AUTH** (RFC 5034) is the extensible path, and it requires implementations to support PLAIN over TLS. That is a
-  requirement on a whole implementation that pop3kit does not yet meet on its own (row `pop3.auth.sasl`).
+- **AUTH** (RFC 5034) is the extensible path, and it requires implementations to support PLAIN over TLS. The client
+  does through `Client::authenticate`; the TLS itself, and the certificate check, are the caller's (row
+  `pop3.tls.driver`).
 
 ## Out of scope
 
@@ -36,7 +40,7 @@ Read from the `primarysource` RFC collection on 2026-12-12 with `rfc_info`, `rfc
 |---|---|
 | 1734 (old AUTH), 5721 (experimental UTF-8), 1725 (old POP3) | obsoleted |
 | 2384 (POP URL), 6186 (SRV) | locating a server is the caller's business |
-| 2195 (CRAM-MD5), 4422 (SASL) | mechanisms and framework belong to `mxkit-sasl` |
+| 2195 (CRAM-MD5) | mechanisms belong to `mxkit-sasl` |
 | 5322, 6532 | message contents belong to `mxkit-message` |
 
 ## Not verified
