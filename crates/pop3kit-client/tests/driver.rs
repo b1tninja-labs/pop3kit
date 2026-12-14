@@ -756,3 +756,16 @@ fn explanatory_text_between_anchors_is_passed_over() {
     );
     assert_eq!(TrustAnchors::from_pem(&bundle).unwrap().len(), 2);
 }
+
+#[test]
+fn the_longest_duration_is_no_limit_rather_than_a_panic() {
+    let mut options = options();
+    options.handshake_timeout = Duration::MAX;
+    options.reply_timeout = Duration::MAX;
+    options.response_timeout = Duration::MAX;
+    for security in BOTH {
+        let (address, server) = tls_peer(security, GOOD, pop3);
+        session(&mut over(address, security, &options).unwrap());
+        server.join().unwrap().unwrap();
+    }
+}

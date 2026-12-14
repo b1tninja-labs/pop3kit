@@ -110,7 +110,7 @@ impl Connection {
         security: Security,
         options: &Options,
     ) -> Result<Self, Error> {
-        let deadline = Instant::now() + options.handshake_timeout;
+        let deadline = after(options.handshake_timeout);
         let mut last = Error::Io(ErrorKind::NotFound.into());
         for address in (host, port).to_socket_addrs().map_err(Error::Io)? {
             match TcpStream::connect_timeout(&address, left(deadline)?) {
@@ -135,7 +135,7 @@ impl Connection {
         security: Security,
         options: &Options,
     ) -> Result<Self, Error> {
-        let deadline = Instant::now() + options.handshake_timeout;
+        let deadline = after(options.handshake_timeout);
         Self::establish(stream, server_name, security, options, deadline)
     }
 
@@ -345,7 +345,7 @@ impl Connection {
         if self.dead {
             return Err(Error::Closed);
         }
-        let mut deadline = Instant::now() + self.reply_timeout;
+        let mut deadline = after(self.reply_timeout);
         if let Some(limit) = limit {
             deadline = deadline.min(limit);
         }
@@ -411,6 +411,12 @@ impl Connection {
         }
         Ok(event)
     }
+}
+
+/// The instant `timeout` from now. A timeout too long for the clock, such as [`Duration::MAX`] given for none, is cut
+/// to what it can hold.
+fn after(timeout: Duration) -> Instant {
+    Instant::now() + timeout.min(Duration::from_secs(u64::from(u32::MAX)))
 }
 
 /// What is left of the time until `deadline`, an error when none is.
