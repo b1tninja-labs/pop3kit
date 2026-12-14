@@ -1,0 +1,25 @@
+[package]
+name = "pop3kit-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "A blocking POP3 client over Implicit TLS or STLS that verifies the server's identity."
+readme = "../../README.md"
+publish = false
+
+# First-party sibling path dependencies only.
+[dependencies]
+pop3kit = { path = "../pop3kit", version = "0.1.0" }
+# The TLS engine and its socket driver, with operating-system entropy.
+tlskit = { path = "../../../tlskit", version = "0.2.0" }
+tlskit-io = { path = "../../../tlskit/tlskit-io", version = "0.2.0" }
+# PEM, and the public key of a certificate for the handshake signature.
+tlskit-pki = { path = "../../../tlskit/tlskit-pki", version = "0.2.0" }
+# The server's certificate: a path to a trust anchor (RFC 5280) and the host name (RFC 9525), with tlskit checking
+# the signatures.
+certpath = { path = "../../../certpath", version = "0.1.0" }
+certpath-tlskit = { path = "../../../certpath/extras/certpath-tlskit", version = "0.1.0" }
+
+[lints]
+workspace = true

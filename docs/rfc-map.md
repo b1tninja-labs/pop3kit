@@ -9,15 +9,16 @@ Read from the `primarysource` RFC collection on 2026-12-12 with `rfc_info`, `rfc
 | 1939 | Post Office Protocol - Version 3 (STD 53) | Internet Standard | obsoletes 1725; updated by 1957, 2449, 6186, 8314 | 4 on file: 529 verified (§7, a unique-id is not reused while the maildrop exists; a server's duty, ours takes ids from the caller); 8627 verified (wording); 1088 held; 4852 rejected. §1 to §2 not read | commands, replies, states, byte-stuffing, listings, APOP, USER and PASS | M1 |
 | 2449 | POP3 Extension Mechanism | Proposed Standard | updates 1939; updated by 5034 | none. §3 to §8, §10 read | CAPA, initial capabilities, 255 and 512 octet limits, response codes IN-USE and LOGIN-DELAY, PIPELINING | M1, M3 |
 | 5034 | POP3 SASL Authentication Mechanism | Proposed Standard | obsoletes 1734; updates 2449 §6.3 | none. §1 to §8 read | AUTH, the `+ ` continuation, `=` and cancel, strict base64, no success data, service name `pop`, no plaintext mechanism announced or permitted without TLS | M1, M2 |
-| 2595 | Using TLS with IMAP, POP3 and ACAP | Proposed Standard | updated by 4616, 7817, 8314 | 0 verified, 2 held (§2.4 wildcards, a typo). §2, §4 read; §9 searched only | STLS, discarding capabilities, refusing clear-text login | M1 |
-| 8314 | Cleartext Considered Obsolete | Proposed Standard | updates 1939, 2595 and others; updated by 8997 | 1 reported (§7.3, SMTP port history; does not matter). §3, §4.1, §4.2 read | Implicit TLS for POP on port 995; cleartext being retired | M1, M3 |
+| 2595 | Using TLS with IMAP, POP3 and ACAP | Proposed Standard | updated by 4616, 7817, 8314 | 0 verified, 2 held (§2.4 wildcards, replaced by 7817; a §2.2 wording). §2, §4 read; §9 searched only | STLS, discarding capabilities, refusing clear-text login | M1, M3 |
+| 8314 | Cleartext Considered Obsolete | Proposed Standard | updates 1939, 2595 and others; updated by 8997 | 1 reported (§7.3, SMTP port history; does not matter). §3.1, §3.2, §3.4, §4, §4.1, §4.2, §5 to §5.4 read | Implicit TLS for POP on port 995; cleartext being retired; a client must not count an unvalidated certificate | M1, M3 |
 | 3206 | The SYS and AUTH POP Response Codes | Proposed Standard | none | none. §1 to §8 read | SYS/TEMP, SYS/PERM, AUTH, AUTH-RESP-CODE | M1 |
 | 6856 | POP3 Support for UTF-8 | Proposed Standard | obsoletes 5721 | none. §1 to §7 read | UTF8 and LANG commands and capabilities, the UTF8 response code, no STLS after UTF8, SASLprep | M1, M2, M3 |
 | 4647 | Matching of Language Tags (BCP 47) | Best Current Practice | none | 1 verified (a section number). §2.1, §3.3.1 read | the syntax of a language range and basic filtering | M3 |
 | 1957 | Some Observations on Implementations of POP3 | Informational | updates 1939 | none. Read | a status indicator may have no space after it | M1 |
 | 6186 | SRV Records for Locating Email Services | Proposed Standard | updates 1939; updated by 8314, 8553 | searched only | out of scope | |
-| 7817 | TLS Server Identity Check for Email Protocols | Proposed Standard | updates 2595 | info only, text not read | a TLS driver's certificate check | M3 |
-| 8997 | Deprecation of TLS 1.1 for Email | Proposed Standard | updates 8314 | info only, text not read | a TLS driver's versions | M3 |
+| 7817 | TLS Server Identity Check for Email Protocols | Proposed Standard | updates 2595 | none. All read | the driver's check: path first, then the host name used to open the connection; DNS-ID required, CN-ID optional and not taken, URI-ID never; wildcard as the left-most label | M3 |
+| 9525 | Service Identity in TLS | Proposed Standard | obsoletes 6125, which 7817 cites | 0 verified, 1 held (an example). §6 read in part (6.1.1, 6.4 to 6.6) | how names and addresses match, as `certpath` does it | M3 |
+| 8997 | Deprecation of TLS 1.1 for Email | Proposed Standard | updates 8314 | none. §3 read | TLS 1.2 is the lowest version the driver speaks | M3 |
 | 4616 | The PLAIN SASL Mechanism | Proposed Standard | updates 2595; updated by 8996 | 1 verified (wording). §4 read | named as cleartext; built in `mxkit-sasl` | M2 |
 | 4422 | Simple Authentication and Security Layer | Proposed Standard | obsoletes 2222 | none. §3 read | the exchange `Client::authenticate` drives: empty challenge, additional data sent as a challenge, abort | M2 |
 | 5802 | SCRAM | Proposed Standard | updated by 7677, 9266 | 3 verified; 2640 on §5 (who may act as whom, a server's duty). §5 read | a client must treat a wrong or missing server signature as failure; built in `mxkit-sasl` | M2 |
@@ -33,8 +34,8 @@ Read from the `primarysource` RFC collection on 2026-12-12 with `rfc_info`, `rfc
   considerations (info only, text not read). We carry it, and compute it only with the `apop` feature, with
   `cryptokit`'s MD5.
 - **AUTH** (RFC 5034) is the extensible path, and it requires implementations to support PLAIN over TLS. The client
-  does through `Client::authenticate`; the TLS itself, and the certificate check, are the caller's (row
-  `pop3.tls.driver`).
+  does through `Client::authenticate`. The TLS itself, and the certificate check, are the caller's, or those of
+  `pop3kit-client` (row `pop3.tls.driver`).
 
 ## Out of scope
 

@@ -74,7 +74,7 @@ path is in place; the first milestone was built alongside it.
 | [ok] | `pop3.client.pipelining`: several commands outstanding when PIPELINING is announced, answers matched in order | RFC 2449 §6.6 | `crates/pop3kit/tests/client.rs::client_pipelining` |
 | [ok] | `pop3.server.stream`: the server peer sends a message from a caller's source line by line instead of from memory | RFC 1939 §3 | `crates/pop3kit/tests/server.rs::server_streams_a_message` |
 | [ok] | `pop3.utf8.lang-server`: the server peer answers LANG | RFC 6856 §3; RFC 4647 §3.3.1 | `crates/pop3kit/tests/server.rs::server_lang` |
-| [open] | `pop3.tls.driver`: an I/O driver runs Implicit TLS and STLS and checks the server identity (decision D3) | RFC 8314 §3.1; RFC 7817 (text not read) | `crates/pop3kit/tests/roadmap_stubs.rs::tls_driver` |
+| [ok] | `pop3.tls.driver`: an I/O driver runs Implicit TLS and STLS and checks the server identity (decision D3) | RFC 8314 §3.1; RFC 7817 §3; RFC 2595 §4 | `crates/pop3kit-client/tests/driver.rs::tls_driver` |
 
 ## M4: interoperation
 
@@ -90,7 +90,9 @@ path is in place; the first milestone was built alongside it.
 - **D2. SASLprep (built 2026-12-13).** It is in `mxkit-sasl`. The client prepares `USER`, `PASS` and the `APOP` name
   when the server announces `UTF8 USER`; a server configured to announce it prepares what it receives; the APOP
   digest prepares the secret.
-- **D3. TLS driver.** The library is sans-I/O. Recommendation: a second crate, `pop3kit-client`, over `tlskit`, only
-  when a consumer exists.
+- **D3. TLS driver (built 2026-12-13).** The library stays sans-I/O. The driver is a second crate, `pop3kit-client`,
+  over `tlskit` and `certpath`. The recommendation was to wait for a consumer; the owner asked for the open rows to be
+  built, and there is none yet. It checks no revocation and reads no system certificate store: the caller names the
+  trust anchors.
 - **D4. Cleartext default.** The client and server refuse password commands without TLS unless told otherwise, which
   is stricter than RFC 1939 and matches RFC 2595 §2.3 and RFC 5034 §4. Recommendation: keep.

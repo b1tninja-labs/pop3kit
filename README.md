@@ -1,7 +1,7 @@
 # pop3kit
 
-A sans-I/O POP3 client and server protocol library in Rust. No sockets, no `unsafe`, no third-party dependency,
-`no_std` with `alloc`.
+A sans-I/O POP3 client and server protocol library in Rust, `pop3kit`: no sockets, no `unsafe`, no third-party
+dependency, `no_std` with `alloc`. A second crate, `pop3kit-client`, adds a blocking client over TLS.
 
 ```rust
 use pop3kit::{Client, ClientConfig, Command, Event};
@@ -35,8 +35,33 @@ assert_eq!(to_send, b"CAPA\r\n");
 Password commands, and the `AUTH` mechanisms that send a password or token as it is, are refused without TLS unless
 you allow them.
 
-The crate is not published. It depends by path on `../mxkit/crates/mxkit-core` and `../mxkit/crates/mxkit-sasl`, which
-depends on `../cryptokit` (used here too, for `apop`), so check out `mxkit` and `cryptokit` beside it.
+## `pop3kit-client`
+
+```rust,no_run
+use pop3kit_client::pop3kit::{Command, sasl::PlainClient};
+use pop3kit_client::{Connection, IMPLICIT_TLS_PORT, Options, Security, TrustAnchors};
+
+let anchors = TrustAnchors::from_pem_file("roots.pem".as_ref())?;
+let options = Options::new(anchors);
+let mut pop = Connection::connect("pop.example.org", IMPLICIT_TLS_PORT, Security::Implicit, &options)?;
+pop.authenticate(PlainClient::new("", "user", "password")?)?;
+pop.next_event()?; // Event::Authenticated, or Event::Refused
+pop.quit()?;
+```
+
+- Implicit TLS (port 995) or `STLS` (port 110). A `Connection` exists only inside TLS 1.2 or newer, so nothing but
+  `STLS` is ever sent in clear, and a server that refuses it is given up on.
+- The server is always checked: a path to a trust anchor you name, the host name (or IP address) you asked for in the
+  certificate's `subjectAltName`, and the handshake signature (RFC 7817). No setting skips this. Give the name your
+  user or configuration gave, never one learned from the network.
+- **Revocation is not checked**, no system certificate store is read, and a self-signed server certificate is refused.
+- Time is bounded before TLS, for each event and for each whole answer, and a message by size (`Options`). Looking up
+  the host is the system's and is not timed.
+- It has been tried against its own loopback peers only, not against a real POP3 server. `tlskit` has had no external
+  audit.
+
+The crates are not published. They depend by path on sibling checkouts beside this one: `mxkit` and `cryptokit`, and
+for the client `tlskit`, `certpath`, `x509kit`, `berkit` and `pemkit`.
 `PLAN.md` holds the design, `ROADMAP.md` what is built and what is not, `docs/rfc-map.md` the specifications.
 
 Licensed under Apache-2.0.

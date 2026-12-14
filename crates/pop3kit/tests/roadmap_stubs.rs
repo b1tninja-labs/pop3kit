@@ -2,12 +2,6 @@
 //! built.
 
 #[test]
-#[ignore = "pop3.tls.driver"]
-fn tls_driver() {
-    unimplemented!()
-}
-
-#[test]
 #[ignore = "pop3.interop.server"]
 fn interop_with_a_real_server() {
     unimplemented!()

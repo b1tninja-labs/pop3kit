@@ -9,9 +9,12 @@ third-party stack.
 
 ## Shape
 
-One crate, `pop3kit`: `no_std` + `alloc`, `unsafe` forbidden, no third-party dependency, no I/O. The caller moves
-octets and supplies TLS, timestamps and the decision who may log in. Line framing, dot-stuffing and base64
+The protocol crate, `pop3kit`: `no_std` + `alloc`, `unsafe` forbidden, no third-party dependency, no I/O. The caller
+moves octets and supplies TLS, timestamps and the decision who may log in. Line framing, dot-stuffing and base64
 come from `mxkit-core`, the SASL mechanisms from `mxkit-sasl`.
+
+The driver crate, `pop3kit-client`, is for a caller that wants the sockets and TLS done: a blocking client over
+`tlskit`, with `certpath` judging the certificate. All the I/O is here.
 
 | Module | Holds |
 |---|---|
@@ -20,6 +23,12 @@ come from `mxkit-core`, the SASL mechanisms from `mxkit-sasl`.
 | `listing` | `Stat`, scan and unique-id listings, capabilities |
 | `client` | the client session: commands in, events out, in order |
 | `server` | a small server, the test peer; messages in memory or streamed from the caller |
+
+| `pop3kit-client` module | Holds |
+|---|---|
+| `connection` | `Connection`: Implicit TLS or `STLS`, commands and events, time and size limits |
+| `trust` | `TrustAnchors` and the judgement of the server's certificate and handshake signature |
+| `error` | why a connection failed |
 
 ## Design
 
@@ -49,6 +58,13 @@ come from `mxkit-core`, the SASL mechanisms from `mxkit-sasl`.
   buffers out; errors carry no input. Nothing is wiped from memory.
 - **Languages.** The server holds no catalogue: each `Language` comes with the caller's translations of the server's
   fixed texts, the rest stay English, and ranges are matched by basic filtering.
+- **TLS driver.** A `Connection` exists only once the handshake has succeeded, so it has no clear-text login and no
+  setting that skips a check. The certificate needs a path to an anchor of the caller, the server name in its
+  `subjectAltName` (never the Common Name; a wildcard only as the whole left-most label) and the handshake signature
+  under its key. With `STLS` only that command goes in clear, without asking `CAPA` first, since that answer could be
+  forged; a refusal is final. Every wait is bounded: all before TLS by one deadline, each event, each whole answer, and
+  the size of a message. Revocation is not checked. A self-signed server certificate is refused even when it is given
+  as an anchor. TLS 1.2 is the lowest version.
 - **Server.** It answers the transaction commands itself and asks the caller about logins, TLS and streamed messages.
   A message held in memory is written whole into the output buffer, once for each pipelined `RETR`, which is enough for
   a test peer. A streamed one is written as its lines are given, and nothing else is read meanwhile. Its size is
@@ -64,5 +80,4 @@ come from `mxkit-core`, the SASL mechanisms from `mxkit-sasl`.
 
 ## Ladder
 
-`ROADMAP.md` has the milestones M1 to M4; M1 and M2 are built, and of M3 pipelining, streaming and `LANG`. The TLS
-driver and interoperation are open.
+`ROADMAP.md` has the milestones M1 to M4; M1 to M3 are built. Interoperation is open.

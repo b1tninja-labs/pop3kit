@@ -9,7 +9,8 @@ authority on sequencing; `../ROADMAP.md` governs the work itself.
 
 - `mxkit-core` and `mxkit-sasl` (path), the latter for AUTH and SASLprep.
 - `cryptokit` (path), only with the `apop` feature, for MD5.
-- Proposed, not yet used: `tlskit` for STLS in an I/O driver.
+- `pop3kit-client` only: `tlskit`, `tlskit-io`, `tlskit-pki`, `certpath` and `certpath-tlskit` (path), which bring
+  `x509kit`, `pemkit`, `berkit` and, from crates.io, the first-party `cryptokit`.
 
 ## Consumed by
 
