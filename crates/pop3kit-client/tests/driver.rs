@@ -647,39 +647,35 @@ enum Idle {
     Close,
 }
 
+/// The peer's thread, which gives what it heard.
+type Heard = JoinHandle<Result<Vec<u8>, Vec<u8>>>;
+
 /// Answer `CAPA`, then misbehave while idle. Gives the connection once that has happened, and what the server heard
 /// after it.
-fn idled(idle: Idle) -> (Connection, JoinHandle<Result<Vec<u8>, Vec<u8>>>) {
+fn idled(idle: Idle) -> (Connection, Heard) {
     let (done, wait) = mpsc::channel();
-    let (mut connection, server) = {
-        let (address, server) = tls_peer(Security::Implicit, GOOD, move |peer| {
-            peer.line().unwrap();
-            peer.heard.clear();
-            match idle {
-                Idle::WithTheAnswer(line) => {
-                    peer.say(format!("+OK\r\n.\r\n{line}").as_bytes());
-                }
-                _ => {
-                    peer.say(b"+OK\r\n.\r\n");
-                }
+    let (address, server) = tls_peer(Security::Implicit, GOOD, move |peer| {
+        peer.line().unwrap();
+        peer.heard.clear();
+        let mut answer = String::from("+OK\r\n.\r\n");
+        if let Idle::WithTheAnswer(line) = idle {
+            answer.push_str(line);
+        }
+        peer.say(answer.as_bytes());
+        // Not before the client has read the answer, so that what follows is not read with it.
+        wait.recv().unwrap();
+        match idle {
+            Idle::Later(line) => {
+                peer.say(line.as_bytes());
             }
-            // Not before the client has read the answer, so that what follows is not read with it.
-            wait.recv().unwrap();
-            match idle {
-                Idle::Later(line) => {
-                    peer.say(line.as_bytes());
-                }
-                Idle::CloseNotify => peer.close_notify(),
-                Idle::Close => peer.stream.shutdown(std::net::Shutdown::Write).unwrap(),
-                Idle::WithTheAnswer(_) => {}
-            }
-            done_marker(peer)
-        });
-        (
-            over(address, Security::Implicit, &options()).unwrap(),
-            server,
-        )
-    };
+            Idle::CloseNotify => peer.close_notify(),
+            Idle::Close => peer.stream.shutdown(std::net::Shutdown::Write).unwrap(),
+            Idle::WithTheAnswer(_) => {}
+        }
+        peer.drain();
+        std::mem::take(&mut peer.heard)
+    });
+    let mut connection = over(address, Security::Implicit, &options()).unwrap();
     connection.send(Command::Capa).unwrap();
     assert!(matches!(
         connection.next_event().unwrap(),
@@ -689,11 +685,6 @@ fn idled(idle: Idle) -> (Connection, JoinHandle<Result<Vec<u8>, Vec<u8>>>) {
     // Time for the loopback to deliver it.
     thread::sleep(Duration::from_millis(300));
     (connection, server)
-}
-
-fn done_marker(peer: &mut Peer) -> Vec<u8> {
-    peer.drain();
-    std::mem::take(&mut peer.heard)
 }
 
 #[test]
