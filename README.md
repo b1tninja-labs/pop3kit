@@ -54,7 +54,8 @@ pop.quit()?;
 - Implicit TLS (port 995) or `STLS` (port 110). A `Connection` exists only inside TLS 1.2 or newer, so nothing but
   `STLS` is ever sent in clear, and a server that refuses it is given up on.
 - The server is always checked: a path to a trust anchor you name, the host name (or IP address) you asked for in the
-  certificate's `subjectAltName`, and the handshake signature (RFC 7817). No setting skips this. Give the name your
+  certificate's `subjectAltName`, and the handshake signature (RFC 7817). A certificate whose extended key usage
+  leaves out `serverAuth`, or whose key usage leaves out `digitalSignature`, is refused. No setting skips this. Give the name your
   user or configuration gave, never one learned from the network.
 - **Revocation is not checked**, no system certificate store is read, and a self-signed server certificate is refused.
 - Time is bounded before TLS, for each event and for each whole answer, and a message by size (`Options`). Looking up

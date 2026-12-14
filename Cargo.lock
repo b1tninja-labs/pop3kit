@@ -72,6 +72,7 @@ dependencies = [
  "tlskit",
  "tlskit-io",
  "tlskit-pki",
+ "x509kit",
 ]
 
 [[package]]

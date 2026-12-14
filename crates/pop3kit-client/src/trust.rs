@@ -1,5 +1,5 @@
 //! Whether the server a connection reached is the one the caller meant: a certification path to a trust anchor
-//! (RFC 5280 section 6, by `certpath`), the name in the certificate (RFC 7817 section 3, by the rules of RFC 9525),
+//! (RFC 5280 section 6, by `certpath`) to a certificate that may sign for a TLS server, the name in the certificate (RFC 7817 section 3, by the rules of RFC 9525),
 //! and the handshake signature under its key. All three, or the handshake fails.
 
 use std::fmt;
@@ -19,6 +19,7 @@ use tlskit::Alert;
 use tlskit::auth::{Authenticator, ServerAuth, Verdict};
 use tlskit::sigverify;
 use tlskit_pki::{pem, spki};
+use x509kit::extvals::KeyUsageBit;
 
 use crate::error::CertificateError;
 
@@ -173,8 +174,10 @@ impl Verifier {
             .and_then(|d| i64::try_from(d.as_secs()).ok())
             .ok_or(CertificateError::Clock)?;
         let mut inputs = Inputs::new(time);
+        // RFC 9846 section 4.5.1.2: the server signs the handshake with this key, so a keyUsage extension, when there
+        // is one, must assert digitalSignature. TLS 1.2 asks the same of the ECDHE suites (RFC 5246 section 7.4.2).
         inputs.purpose = Purpose {
-            key_usage: None,
+            key_usage: Some(KeyUsageBit::DigitalSignature),
             extended_key_usage: Some(SERVER_AUTH),
             allow_any_extended_key_usage: false,
         };

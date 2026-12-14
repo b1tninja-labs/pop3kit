@@ -402,6 +402,34 @@ fn a_certificate_that_should_not_be_trusted_is_refused_with_nothing_sent() {
 }
 
 #[test]
+fn a_key_usage_without_digital_signature_is_refused() {
+    let mut options = options();
+    options.anchors = TrustAnchors::from_pem_file(&data("ku-ca.pem")).unwrap();
+    for tls12 in [false, true] {
+        for security in BOTH {
+            // RFC 9846 section 4.5.1.2 asks for the bit only when the extension is present.
+            let identity = Identity {
+                tls12,
+                ..with("no-key-usage.pem")
+            };
+            let (address, server) = tls_peer(security, identity, Peer::drain);
+            drop(over(address, security, &options).unwrap());
+            server.join().unwrap().unwrap();
+
+            let identity = Identity {
+                tls12,
+                ..with("no-signature.pem")
+            };
+            let error = refused(identity, NAME, security, &options);
+            assert!(
+                matches!(error, Error::Certificate(CertificateError::Untrusted)),
+                "{tls12} {security:?}: {error:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn wildcards_are_one_left_most_label() {
     for (name, matches) in [
         (NAME, true),

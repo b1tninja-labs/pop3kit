@@ -77,6 +77,8 @@ path is in place; the first milestone was built alongside it.
 | [ok] | `pop3.utf8.lang-server`: the server peer answers LANG | RFC 6856 §3; RFC 4647 §3.3.1 | `crates/pop3kit/tests/server.rs::server_lang` |
 | [ok] | `pop3.tls.driver`: an I/O driver runs Implicit TLS and STLS and checks the server identity (decision D3) | RFC 8314 §3.1; RFC 7817 §3; RFC 2595 §4 | `crates/pop3kit-client/tests/driver.rs::tls_driver` |
 
+| [ok] | `pop3.tls.key-usage`: a server certificate whose Key Usage extension does not assert digitalSignature is refused | RFC 9846 §4.5.1.2; RFC 5246 §7.4.2 | `crates/pop3kit-client/tests/driver.rs::a_key_usage_without_digital_signature_is_refused` |
+
 ## M4: interoperation
 
 | Status | Obligation | Anchor | Test |

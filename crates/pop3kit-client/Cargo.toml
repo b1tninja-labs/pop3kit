@@ -20,6 +20,8 @@ tlskit-pki = { path = "../../../tlskit/tlskit-pki", version = "0.2.0" }
 # the signatures.
 certpath = { path = "../../../certpath", version = "0.1.0" }
 certpath-tlskit = { path = "../../../certpath/extras/certpath-tlskit", version = "0.1.0" }
+# Names the key usage bit certpath is asked to require of the server's certificate.
+x509kit = { path = "../../../x509kit", version = "0.1.0" }
 
 [lints]
 workspace = true

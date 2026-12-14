@@ -24,6 +24,13 @@ Read from the `primarysource` RFC collection on 2026-12-12 with `rfc_info`, `rfc
 | 5802 | SCRAM | Proposed Standard | updated by 7677, 9266 | 3 verified; 2640 on §5 (who may act as whom, a server's duty). §5 read | a client must treat a wrong or missing server signature as failure; built in `mxkit-sasl` | M2 |
 | 7628 | SASL Mechanisms for OAuth | Proposed Standard | none | 0 verified, 2 reported. §3.2.3 read, the TLS requirement of §3 and §4 searched | OAUTHBEARER needs TLS; the `%x01` reply to an error result; built in `mxkit-sasl` | M2 |
 
+Read 2026-12-14 for the driver's check of the server's certificate:
+
+| RFC | Title | Status | Errata checked | What we take from it | Milestone |
+|---|---|---|---|---|---|
+| 9846 | TLS 1.3 | Proposed Standard, obsoletes 8446 and 5246 | 1 verified (E.2, version negotiation; does not matter here), 5 reported. §4.5.1.2 read | the server's certificate must assert digitalSignature when it has a Key Usage extension | M3 |
+| 5246 | TLS 1.2 | obsoleted by 8446 and 9846 | lines of §7.4.2 read for this one rule | the same for ECDHE_RSA, the rule a TLS 1.2 handshake had | M3 |
+
 ## Status of USER/PASS and APOP
 
 - **USER and PASS** are optional commands of the current Internet Standard (RFC 1939 §7) and have a capability
