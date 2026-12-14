@@ -1026,3 +1026,19 @@ fn stls_is_not_announced_after_utf8() {
     send(&mut server, "CAPA\r\n").unwrap();
     assert!(!output(&mut server).contains("\r\nSTLS\r\n"));
 }
+
+#[test]
+fn a_mechanism_is_named_as_configured() {
+    let mut server = server(ServerConfig {
+        tls_active: true,
+        sasl: vec!["PLAIN".into()],
+        ..ServerConfig::default()
+    });
+    assert_eq!(
+        send(&mut server, "AUTH plain\r\n"),
+        Ok(Some(Request::Auth {
+            mechanism: "PLAIN".into(),
+            initial: None
+        }))
+    );
+}

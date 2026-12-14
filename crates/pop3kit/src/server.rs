@@ -775,15 +775,18 @@ impl Server {
         initial: Option<Secret>,
         cleartext_ok: bool,
     ) -> Option<Request> {
-        let known = self
+        // Passed on as the caller spelt it, so that it can be matched exactly.
+        let configured = self
             .config
             .sasl
             .iter()
-            .any(|m| m.eq_ignore_ascii_case(&mechanism));
-        if !known || (sends_reusable_secret(&mechanism) && !cleartext_ok) {
+            .find(|m| m.eq_ignore_ascii_case(&mechanism))
+            .filter(|m| cleartext_ok || !sends_reusable_secret(m))
+            .cloned();
+        let Some(mechanism) = configured else {
             self.err("mechanism not available");
             return None;
-        }
+        };
         let initial = initial.map(|i| {
             if i.expose() == b"=" {
                 Secret::new(Vec::new())
