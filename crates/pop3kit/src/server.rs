@@ -835,7 +835,12 @@ impl Server {
         if !params.is_empty() {
             list.push(Capability::new("SASL", &params));
         }
-        if self.config.stls && !self.config.tls_active && self.phase == Phase::Authorization {
+        // RFC 6856 section 2.1: not after UTF8.
+        if self.config.stls
+            && !self.config.tls_active
+            && !self.utf8
+            && self.phase == Phase::Authorization
+        {
             list.push(Capability::new("STLS", &[]));
         }
         if self.config.utf8 {

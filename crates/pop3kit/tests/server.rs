@@ -1011,3 +1011,18 @@ fn a_failed_stls_session_cannot_be_reported_as_established() {
     assert_eq!(send(&mut server, "USER mallory\r\n"), failed);
     assert_eq!(server.tls_established().map(|()| None), failed);
 }
+
+#[test]
+fn stls_is_not_announced_after_utf8() {
+    let mut server = server(ServerConfig {
+        stls: true,
+        utf8: true,
+        ..ServerConfig::default()
+    });
+    send(&mut server, "CAPA\r\n").unwrap();
+    assert!(output(&mut server).contains("\r\nSTLS\r\n"));
+    send(&mut server, "UTF8\r\n").unwrap();
+    let _ = server.take_output();
+    send(&mut server, "CAPA\r\n").unwrap();
+    assert!(!output(&mut server).contains("\r\nSTLS\r\n"));
+}
