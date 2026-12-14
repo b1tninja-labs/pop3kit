@@ -21,7 +21,9 @@ assert_eq!(to_send, b"CAPA\r\n");
 - `Server`: a small engine meant as the peer in tests. A message is held in memory, or streamed: `RETR` and `TOP` of a
   `Message::streamed` ask the caller for the lines, and pipelined commands wait. A source that gives a bad line or does
   not add up to the message's size ends the session without the final line. With `ServerConfig::languages` it answers
-  `LANG` and writes its own texts in the chosen `Language`, using the translations given.
+  `LANG` and writes its own texts in the chosen `Language`, using the translations given. Once `OUTPUT_LIMIT` octets
+  of pipelined answers are waiting it stops taking up commands: while `Server::paused` is true, send the output and
+  `poll` again before reading more.
 - `Command`, `Reply`, the listing types: the codec, usable alone.
 - `Client::authenticate` drives `AUTH` with a mechanism of `mxkit-sasl`, re-exported as `pop3kit::sasl` (PLAIN,
   EXTERNAL, OAUTHBEARER, SCRAM, and LOGIN, XOAUTH2 and CRAM-MD5 for old servers). A success the mechanism does not accept, such as a `SCRAM` server that has not proved

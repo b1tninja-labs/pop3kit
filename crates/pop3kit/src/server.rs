@@ -19,6 +19,11 @@ use crate::limits::Limits;
 use crate::listing::{Capability, ScanListing, Stat, UidListing};
 use crate::response::{Continuation, Reply, ReplyError, apop_timestamp};
 
+/// How many octets of answers may wait to be taken before [`Server::poll`] stops taking up further commands.
+///
+/// An answer is never cut, so the output can reach this much and one more answer.
+pub const OUTPUT_LIMIT: usize = 65_536;
+
 /// A message of the maildrop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
@@ -297,6 +302,8 @@ pub struct Server {
     maildrop: Vec<(Message, bool)>,
     input: LineBuffer,
     output: Vec<u8>,
+    /// The last [`poll`](Self::poll) left commands waiting for the output to be taken.
+    paused: bool,
     phase: Phase,
     waiting: Waiting,
     user: Option<String>,
@@ -335,6 +342,7 @@ impl Server {
             maildrop: maildrop.into_iter().map(|m| (m, false)).collect(),
             input: LineBuffer::new(),
             output: Vec::new(),
+            paused: false,
             phase: Phase::Authorization,
             waiting: Waiting::Command,
             user: None,
@@ -370,19 +378,33 @@ impl Server {
         }
     }
 
-    /// The octets to send. `RETR` of a message held in memory puts the whole of it here, once for each pipelined
-    /// command; a [streamed](Message::streamed) one arrives a line at a time.
+    /// The octets to send. `RETR` of a message held in memory puts the whole of it here; a
+    /// [streamed](Message::streamed) one arrives a line at a time. Pipelined answers gather up to about
+    /// [`OUTPUT_LIMIT`].
     #[must_use]
     pub fn take_output(&mut self) -> Vec<u8> {
         mem::take(&mut self.output)
     }
 
-    /// Process commands until one needs the caller, or the input runs out.
+    /// Whether the last [`poll`](Self::poll) stopped with input still waiting because [`OUTPUT_LIMIT`] octets or
+    /// more of output had not been taken.
+    #[must_use]
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Process commands until one needs the caller, the input runs out, or [`OUTPUT_LIMIT`] octets of output are
+    /// waiting.
+    ///
+    /// `Ok(None)` with [`paused`](Self::paused) true is the last of these: send [`take_output`](Self::take_output),
+    /// then call `poll` again, before reading more from the transport. A caller that reads instead leaves commands
+    /// unanswered, and its input buffer grows.
     ///
     /// # Errors
     ///
     /// [`ServerError::Protocol`], permanently.
     pub fn poll(&mut self) -> Result<Option<Request>, ServerError> {
+        self.paused = false;
         if let Some(e) = self.failed {
             return Err(e);
         }
@@ -400,6 +422,10 @@ impl Server {
                     return Ok(None);
                 }
                 return Err(self.fail(ProtocolError::PlaintextAfterStls));
+            }
+            if self.output.len() >= OUTPUT_LIMIT && !self.input.is_empty() {
+                self.paused = true;
+                return Ok(None);
             }
             let limit = match self.waiting {
                 Waiting::ClientResponse(_) => self.config.limits.auth_line,

@@ -267,6 +267,9 @@ fn pop3(peer: &mut Peer) -> Vec<u8> {
             }
         }
         peer.say(&server.take_output());
+        if server.paused() {
+            continue; // commands are still waiting; nothing more is read until they are answered
+        }
         if !peer.pump() {
             return std::mem::take(&mut peer.heard);
         }

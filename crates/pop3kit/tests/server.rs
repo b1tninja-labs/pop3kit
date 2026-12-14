@@ -7,7 +7,8 @@ use pop3kit::sasl::{
 };
 use pop3kit::{
     ApopDigest, Client, ClientConfig, Command, Event, Language, LanguageError, Limits, Message,
-    ProtocolError, Request, Secret, Server, ServerConfig, ServerError, SourceError, State,
+    OUTPUT_LIMIT, ProtocolError, Request, Secret, Server, ServerConfig, ServerError, SourceError,
+    State,
 };
 
 const FIRST: &str = "Subject: one\r\n\r\n.dot\r\nline two\r\nline three\r\n";
@@ -275,23 +276,27 @@ fn exchange(client: &mut Client, server: &mut Server, chunk: usize) -> Vec<Event
     for piece in client.take_output().chunks(chunk) {
         server.receive(piece);
     }
-    while let Some(request) = server.poll().unwrap() {
-        match request {
-            Request::Auth { .. } => server.challenge("").unwrap(),
-            Request::Password { .. } | Request::Apop { .. } | Request::AuthResponse(_) => {
-                server.accept().unwrap();
+    loop {
+        while let Some(request) = server.poll().unwrap() {
+            match request {
+                Request::Auth { .. } => server.challenge("").unwrap(),
+                Request::Password { .. } | Request::Apop { .. } | Request::AuthResponse(_) => {
+                    server.accept().unwrap();
+                }
+                Request::Message { .. } => panic!("no message of this maildrop is streamed"),
+                Request::StartTls | Request::Quit { .. } => break,
             }
-            Request::Message { .. } => panic!("no message of this maildrop is streamed"),
-            Request::StartTls | Request::Quit { .. } => break,
+        }
+        for piece in server.take_output().chunks(chunk) {
+            client.receive(piece);
+            while let Some(event) = client.poll().unwrap() {
+                events.push(event);
+            }
+        }
+        if !server.paused() {
+            return events;
         }
     }
-    for piece in server.take_output().chunks(chunk) {
-        client.receive(piece);
-        while let Some(event) = client.poll().unwrap() {
-            events.push(event);
-        }
-    }
-    events
 }
 
 #[test]
@@ -1041,4 +1046,64 @@ fn a_mechanism_is_named_as_configured() {
             initial: None
         }))
     );
+}
+
+/// A server in the transaction state over `maildrop`.
+fn logged_in_over(maildrop: Vec<Message>) -> Server {
+    let mut server = Server::new(cleartext(), maildrop);
+    send(&mut server, "USER a\r\nPASS b\r\n").unwrap();
+    server.accept().unwrap();
+    let _ = server.take_output();
+    server
+}
+
+#[test]
+fn pipelined_answers_wait_for_the_output_to_be_taken() {
+    let text = ("x".repeat(998) + "\r\n").repeat(100);
+    let many: Vec<Message> = (0..5000)
+        .map(|n| Message::new(SECOND, &format!("uid-{n}")).unwrap())
+        .collect();
+    for (command, maildrop) in [
+        ("RETR 1", vec![Message::new(text.clone(), "u").unwrap()]),
+        ("TOP 1 1000", vec![Message::new(text.clone(), "u").unwrap()]),
+        ("LIST", many.clone()),
+        ("UIDL", many.clone()),
+    ] {
+        // One answer alone, to measure it.
+        let mut server = logged_in_over(maildrop.clone());
+        send(&mut server, &format!("{command}\r\n")).unwrap();
+        let one = server.take_output();
+
+        let mut server = logged_in_over(maildrop);
+        let batch = format!("{command}\r\n").repeat(200) + "NOOP\r\nQUIT\r\n";
+        server.receive(batch.as_bytes());
+        let mut answers = Vec::new();
+        let quit = loop {
+            let request = server.poll().unwrap();
+            // A pause is told apart from input that ran out.
+            let paused = server.paused();
+            assert!(!paused || request.is_none(), "{command}");
+            // Polling again without taking the output adds nothing.
+            let again = if request.is_none() {
+                server.poll().unwrap()
+            } else {
+                None
+            };
+            assert_eq!(again, None, "{command}");
+            let output = server.take_output();
+            assert!(output.len() < 200_000, "{command}: {}", output.len());
+            assert!(!output.is_empty(), "{command}: no progress");
+            assert!(!paused || output.len() >= OUTPUT_LIMIT, "{command}");
+            answers.extend(output);
+            if let Some(request) = request {
+                break request;
+            }
+        };
+        assert_eq!(quit, Request::Quit { removed: vec![] });
+        // Every answer, whole and in order.
+        let mut wanted = one.repeat(200);
+        wanted.extend_from_slice(b"+OK\r\n+OK signing off\r\n");
+        assert!(answers == wanted, "{command}");
+        assert!(!server.paused(), "{command}");
+    }
 }

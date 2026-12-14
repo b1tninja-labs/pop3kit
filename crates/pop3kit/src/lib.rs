@@ -8,7 +8,9 @@
 //!
 //! Octets received are held until they are polled, so a caller that polls until `Ok(None)` between reads holds
 //! at most one line limit plus one read. While a [`Request`] of the server waits for the caller nothing is polled, so
-//! the caller should answer it before reading again.
+//! the caller should answer it before reading again. The server also stops taking up pipelined commands once
+//! [`OUTPUT_LIMIT`] octets of answers are waiting: while [`Server::paused`] says so, send the output and poll again
+//! before reading.
 //!
 //! ```
 //! use pop3kit::{Client, ClientConfig, Command, Event};
@@ -52,4 +54,6 @@ pub use language::{Language, LanguageError};
 pub use limits::Limits;
 pub use listing::{Capabilities, Capability, Expire, LoginDelay, ScanListing, Stat, UidListing};
 pub use response::{Continuation, REPLY_LIMIT, Reply, ReplyError, ResponseCode, apop_timestamp};
-pub use server::{Message, MessageError, Request, Server, ServerConfig, ServerError, SourceError};
+pub use server::{
+    Message, MessageError, OUTPUT_LIMIT, Request, Server, ServerConfig, ServerError, SourceError,
+};
