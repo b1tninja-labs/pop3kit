@@ -316,9 +316,15 @@ fn cleartext_passwords_are_refused_by_default() {
             mechanism: "LOGIN".into(),
             initial: None,
         },
+        Command::Auth {
+            mechanism: "xoauth2".into(),
+            initial: None,
+        },
     ] {
         assert_eq!(client.send(command), Err(SendError::CleartextRefused));
     }
+    let token = sasl::XOAuth2Client::new("mrose", "abc").unwrap();
+    assert_eq!(client.authenticate(token), Err(SendError::CleartextRefused));
     assert_eq!(client.take_output(), b"");
     let mut client = greeted(ClientConfig {
         allow_cleartext_auth: true,

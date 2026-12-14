@@ -15,7 +15,7 @@ pub const COMMAND_LIMIT: usize = 255;
 /// Whether the SASL mechanism of this name sends a password or a bearer token as it is, so that it may only run
 /// under TLS (RFC 5034 section 4, RFC 7628 section 3).
 pub(crate) fn sends_reusable_secret(mechanism: &str) -> bool {
-    ["PLAIN", "LOGIN", "OAUTHBEARER"]
+    ["PLAIN", "LOGIN", "OAUTHBEARER", "XOAUTH2"]
         .iter()
         .any(|m| mechanism.eq_ignore_ascii_case(m))
 }

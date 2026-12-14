@@ -43,7 +43,7 @@ come from `mxkit-core`, the SASL mechanisms from `mxkit-sasl`.
 - **APOP and UTF-8.** The digest (cargo feature `apop`) is MD5 from `cryptokit` over the timestamp and the secret
   prepared as a stored string. Where `UTF8 USER` is announced, `USER`, `PASS` and the `APOP` name are prepared as query
   strings on both sides, with `mxkit-sasl`'s SASLprep.
-- **Clear text.** Password commands, and `AUTH` with PLAIN, LOGIN or OAUTHBEARER, are refused without TLS unless the
+- **Clear text.** Password commands, and `AUTH` with PLAIN, LOGIN, OAUTHBEARER or XOAUTH2, are refused without TLS unless the
   caller allows them, and the server does not announce those mechanisms in clear text.
 - **Secrets.** Passwords and exchange lines are `Secret`, hidden from `Debug`; the sessions' `Debug` leaves the
   buffers out; errors carry no input. Nothing is wiped from memory.
