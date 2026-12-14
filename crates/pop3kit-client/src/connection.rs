@@ -24,6 +24,9 @@ pub const IMPLICIT_TLS_PORT: u16 = 995;
 /// The port of POP3 that offers `STLS`.
 pub const STLS_PORT: u16 = 110;
 
+/// The most time spent on records that arrived while nothing was owed and carry no application data.
+const IDLE_READ: Duration = Duration::from_secs(1);
+
 /// How TLS is started. There is no way without it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Security {
@@ -242,6 +245,10 @@ impl Connection {
 
     /// Queue a command and write it, as [`pop3kit::Client::send`].
     ///
+    /// When no answer is owed, whatever the server has sent since the last one, such as the `-ERR` of an idle timeout,
+    /// is an error ([`ProtocolError::Unsolicited`]), and is never taken as the answer to this command. A line still on
+    /// its way when the command is written cannot be told from an answer.
+    ///
     /// # Errors
     ///
     /// [`Error::Send`] leaves the connection as it was; any other ends it.
@@ -317,11 +324,40 @@ impl Connection {
         if self.dead {
             return Err(Error::Closed);
         }
+        let idle = self.client.outstanding() == 0 && self.client.state() != State::Closed;
         if self.client.outstanding() == 0 {
             self.waited = Duration::ZERO;
         }
-        write(&mut self.client)?;
-        self.flush()
+        if idle {
+            self.expect_silence()?;
+        }
+        match write(&mut self.client) {
+            // Nothing is owed, so what makes the session busy is the start of a line nobody asked for.
+            Err(SendError::Busy) if idle => Err(self.end(ProtocolError::Unsolicited.into())),
+            written => {
+                written?;
+                self.flush()
+            }
+        }
+    }
+
+    /// With no answer owed the server has nothing to say: what it said all the same must not become the answer to the
+    /// next command. Looks at what has arrived, without waiting for more.
+    fn expect_silence(&mut self) -> Result<(), Error> {
+        // Lines that came with the last answer.
+        self.client.poll().map_err(|e| self.end(e.into()))?;
+        // A read that would block is left at once, and the socket is as good as before, which it need not be after a
+        // read that timed out.
+        self.tls.stream().set_nonblocking(true)?;
+        let heard = self.tls.recv(IDLE_READ);
+        self.tls.stream().set_nonblocking(false)?;
+        match heard {
+            Err(DriveError::Timeout) => Ok(()),
+            Ok(Some(data)) if data.is_empty() => Ok(()),
+            Ok(Some(_)) => Err(self.end(ProtocolError::Unsolicited.into())),
+            Ok(None) => Err(self.end(Error::Closed)),
+            Err(e) => Err(self.end(drive_error(e, None))),
+        }
     }
 
     fn flush(&mut self) -> Result<(), Error> {

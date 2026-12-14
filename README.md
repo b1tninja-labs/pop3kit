@@ -58,6 +58,8 @@ pop.quit()?;
   leaves out `serverAuth`, or whose key usage leaves out `digitalSignature`, is refused. No setting skips this. Give the name your
   user or configuration gave, never one learned from the network.
 - **Revocation is not checked**, no system certificate store is read, and a self-signed server certificate is refused.
+- What the server sends while it owes nothing, such as the `-ERR` of an idle timeout, ends the connection at the next
+  command; it is never read as that command's answer.
 - Time is bounded before TLS, for each event and for each whole answer, and a message by size (`Options`). Looking up
   the host is the system's and is not timed.
 - It has been tried against its own loopback peers only, not against a real POP3 server. `tlskit` has had no external

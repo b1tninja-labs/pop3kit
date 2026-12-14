@@ -4,6 +4,7 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -627,6 +628,100 @@ fn capa_failure(options: &Options, script: impl FnOnce(&mut Peer) + Send + 'stat
     assert!(matches!(connection.quit(), Err(Error::Closed)));
     server.join().unwrap().unwrap();
     error
+}
+
+/// What the server does while the client owes it a command.
+#[derive(Debug, Clone, Copy)]
+enum Idle {
+    /// A line in the same record as the answer before it, or later on its own.
+    WithTheAnswer(&'static str),
+    Later(&'static str),
+    CloseNotify,
+    Close,
+}
+
+/// Answer `CAPA`, then misbehave while idle. Gives the connection once that has happened, and what the server heard
+/// after it.
+fn idled(idle: Idle) -> (Connection, JoinHandle<Result<Vec<u8>, Vec<u8>>>) {
+    let (done, wait) = mpsc::channel();
+    let (mut connection, server) = {
+        let (address, server) = tls_peer(Security::Implicit, GOOD, move |peer| {
+            peer.line().unwrap();
+            peer.heard.clear();
+            match idle {
+                Idle::WithTheAnswer(line) => {
+                    peer.say(format!("+OK\r\n.\r\n{line}").as_bytes());
+                }
+                _ => {
+                    peer.say(b"+OK\r\n.\r\n");
+                }
+            }
+            // Not before the client has read the answer, so that what follows is not read with it.
+            wait.recv().unwrap();
+            match idle {
+                Idle::Later(line) => {
+                    peer.say(line.as_bytes());
+                }
+                Idle::CloseNotify => peer.close_notify(),
+                Idle::Close => peer.stream.shutdown(std::net::Shutdown::Write).unwrap(),
+                Idle::WithTheAnswer(_) => {}
+            }
+            done_marker(peer)
+        });
+        (
+            over(address, Security::Implicit, &options()).unwrap(),
+            server,
+        )
+    };
+    connection.send(Command::Capa).unwrap();
+    assert!(matches!(
+        connection.next_event().unwrap(),
+        Event::Capabilities(_)
+    ));
+    done.send(()).unwrap();
+    // Time for the loopback to deliver it.
+    thread::sleep(Duration::from_millis(300));
+    (connection, server)
+}
+
+fn done_marker(peer: &mut Peer) -> Vec<u8> {
+    peer.drain();
+    std::mem::take(&mut peer.heard)
+}
+
+#[test]
+fn what_a_server_says_while_idle_answers_nothing() {
+    let unsolicited = |error: &Error| matches!(error, Error::Protocol(ProtocolError::Unsolicited));
+    for idle in [
+        Idle::Later("-ERR idle too long\r\n"),
+        Idle::Later("+OK\r\n"),
+        Idle::Later("+O"),
+        Idle::WithTheAnswer("-ERR idle too long\r\n"),
+        Idle::WithTheAnswer("+O"),
+    ] {
+        for quit in [false, true] {
+            let (mut connection, server) = idled(idle);
+            let result = if quit {
+                connection.quit()
+            } else {
+                connection.send(Command::Capa)
+            };
+            let error = result.expect_err("an answer nobody asked for");
+            assert!(unsolicited(&error), "{idle:?} {quit}: {error:?}");
+            assert_eq!(connection.state(), State::Failed);
+            assert!(matches!(connection.next_event(), Err(Error::Closed)));
+            assert_eq!(server.join().unwrap().unwrap(), b"", "{idle:?}: sent");
+        }
+    }
+    // A server that has gone is found out before the command is written.
+    let (mut connection, server) = idled(Idle::CloseNotify);
+    let error = connection.send(Command::Capa).unwrap_err();
+    assert!(matches!(error, Error::Closed), "{error:?}");
+    assert_eq!(server.join().unwrap().unwrap(), b"");
+    let (mut connection, server) = idled(Idle::Close);
+    let error = connection.send(Command::Capa).unwrap_err();
+    assert!(matches!(error, Error::Truncated), "{error:?}");
+    assert_eq!(server.join().unwrap().unwrap(), b"");
 }
 
 #[test]

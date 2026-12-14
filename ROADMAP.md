@@ -79,6 +79,8 @@ path is in place; the first milestone was built alongside it.
 
 | [ok] | `pop3.tls.key-usage`: a server certificate whose Key Usage extension does not assert digitalSignature is refused | RFC 9846 §4.5.1.2; RFC 5246 §7.4.2 | `crates/pop3kit-client/tests/driver.rs::a_key_usage_without_digital_signature_is_refused` |
 
+| [ok] | `pop3.client.idle`: what the server sends while it owes no answer ends the connection and answers no later command | AGENTS.md invariant 4; RFC 1939 §3 | `crates/pop3kit-client/tests/driver.rs::what_a_server_says_while_idle_answers_nothing` |
+
 ## M4: interoperation
 
 | Status | Obligation | Anchor | Test |
