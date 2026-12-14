@@ -581,8 +581,11 @@ impl Server {
     /// # Errors
     ///
     /// [`ServerError::NotAsked`] without an accepted `STLS`; [`ServerError::Protocol`] when octets arrived in
-    /// clear text after it.
+    /// clear text after it, also once [`poll`](Self::poll) has reported that.
     pub fn tls_established(&mut self) -> Result<(), ServerError> {
+        if let Some(e) = self.failed {
+            return Err(e);
+        }
         if self.phase != Phase::Tls {
             return Err(ServerError::NotAsked);
         }

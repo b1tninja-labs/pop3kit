@@ -999,3 +999,15 @@ fn utf8_saslprep() {
         format!("APOP a {}\r\n", "0".repeat(32)).as_bytes()
     );
 }
+
+#[test]
+fn a_failed_stls_session_cannot_be_reported_as_established() {
+    let mut server = server(ServerConfig {
+        stls: true,
+        ..ServerConfig::default()
+    });
+    assert_eq!(send(&mut server, "STLS\r\n"), Ok(Some(Request::StartTls)));
+    let failed = Err(ServerError::Protocol(ProtocolError::PlaintextAfterStls));
+    assert_eq!(send(&mut server, "USER mallory\r\n"), failed);
+    assert_eq!(server.tls_established().map(|()| None), failed);
+}
