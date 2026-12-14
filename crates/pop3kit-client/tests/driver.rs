@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use pop3kit_client::pop3kit::sasl::PlainClient;
 use pop3kit_client::pop3kit::{
-    Command, Event, LineError, Message, ProtocolError, Request, Server, ServerConfig, State,
+    Command, Event, LineError, Message, ProtocolError, Request, SendError, Server, ServerConfig,
+    State,
 };
 use pop3kit_client::{
     AnchorError, CertificateError, Connection, Error, Options, Security, TrustAnchors,
@@ -304,6 +305,12 @@ fn session(connection: &mut Connection) {
     connection.quit().unwrap();
     assert_eq!(connection.state(), State::Closed);
     assert!(matches!(connection.next_event(), Err(Error::Closed)));
+    for after in [connection.send(Command::Capa), connection.quit()] {
+        assert!(
+            matches!(after, Err(Error::Send(SendError::WrongState))),
+            "{after:?}"
+        );
+    }
 }
 
 /// The refusal, and that the peer was told nothing.

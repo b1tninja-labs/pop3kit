@@ -46,6 +46,10 @@ impl std::error::Error for CertificateError {}
 ///
 /// Every variant but [`Send`](Self::Send) and [`NothingOutstanding`](Self::NothingOutstanding) ends the connection:
 /// later calls answer [`Closed`](Self::Closed). No variant holds anything this side sent.
+///
+/// A `QUIT` that was answered is not an error: after it [`next_event`](crate::Connection::next_event) answers
+/// [`Closed`](Self::Closed), and a call that would queue a command, [`quit`](crate::Connection::quit) included,
+/// answers [`Send`](Self::Send) with [`SendError::WrongState`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
