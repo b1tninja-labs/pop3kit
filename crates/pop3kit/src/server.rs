@@ -718,7 +718,7 @@ impl Server {
                 return Ok(Some(Request::Apop { name, digest }));
             }
             Command::Auth { mechanism, initial } => {
-                return Ok(self.auth(mechanism, initial, cleartext_ok));
+                return Ok(self.auth(&mechanism, initial, cleartext_ok));
             }
             Command::Stls if self.config.stls && !self.config.tls_active && !self.utf8 => {
                 // A client may send nothing more until TLS is up (RFC 2595 section 4).
@@ -771,7 +771,7 @@ impl Server {
 
     fn auth(
         &mut self,
-        mechanism: String,
+        mechanism: &str,
         initial: Option<Secret>,
         cleartext_ok: bool,
     ) -> Option<Request> {
@@ -780,7 +780,7 @@ impl Server {
             .config
             .sasl
             .iter()
-            .find(|m| m.eq_ignore_ascii_case(&mechanism))
+            .find(|m| m.eq_ignore_ascii_case(mechanism))
             .filter(|m| cleartext_ok || !sends_reusable_secret(m))
             .cloned();
         let Some(mechanism) = configured else {
