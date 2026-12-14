@@ -30,7 +30,8 @@ Read from the `primarysource` RFC collection on 2026-12-12 with `rfc_info`, `rfc
   require or urge TLS around them.
 - **APOP** is also an optional command of RFC 1939 §7, announced by the greeting timestamp and deliberately without a
   capability (RFC 2449 §6). No document found here obsoletes it. It rests on MD5; RFC 6151 updates MD5's security
-  considerations (info only, text not read). We carry it and do not compute it.
+  considerations (info only, text not read). We carry it, and compute it only with the `apop` feature, with
+  `cryptokit`'s MD5.
 - **AUTH** (RFC 5034) is the extensible path, and it requires implementations to support PLAIN over TLS. The client
   does through `Client::authenticate`; the TLS itself, and the certificate check, are the caller's (row
   `pop3.tls.driver`).
@@ -42,6 +43,7 @@ Read from the `primarysource` RFC collection on 2026-12-12 with `rfc_info`, `rfc
 | 1734 (old AUTH), 5721 (experimental UTF-8), 1725 (old POP3) | obsoleted |
 | 2384 (POP URL), 6186 (SRV) | locating a server is the caller's business |
 | 2195 (CRAM-MD5) | mechanisms belong to `mxkit-sasl` |
+| 3454, 4013 (stringprep, SASLprep) | built in `mxkit-sasl`, which this crate calls |
 | 5322, 6532 | message contents belong to `mxkit-message` |
 
 ## Not verified

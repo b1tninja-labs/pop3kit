@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use mxkit_core::base64;
+use mxkit_sasl::saslprep_query;
 
 /// Longest command line, in octets including CRLF (RFC 2449 section 4). It does not bound the response lines
 /// of an `AUTH` exchange.
@@ -43,8 +44,9 @@ impl fmt::Debug for Secret {
     }
 }
 
-/// The 16-octet MD5 digest of `APOP` (RFC 1939 section 7), which the caller computes. `Debug` hides it: it allows
-/// the shared secret to be guessed offline.
+/// The 16-octet MD5 digest of `APOP` (RFC 1939 section 7). The caller computes it, or with the cargo feature `apop`
+/// uses `ApopDigest::compute`. `Debug` hides it: it allows the shared secret to be guessed offline. `==` does not
+/// run in constant time; a server compares with `ApopDigest::matches`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ApopDigest(pub [u8; 16]);
 
@@ -189,6 +191,18 @@ impl fmt::Display for CommandError {
 
 impl core::error::Error for CommandError {}
 
+/// `SASLprep` of one argument as a query string; what prepares to nothing is no argument.
+fn query(arg: &str) -> Result<String, CommandError> {
+    let prepared = saslprep_query(arg).map_err(|e| match e {
+        mxkit_sasl::Error::TooLong(_) => CommandError::TooLong,
+        _ => CommandError::BadCharacter,
+    })?;
+    if prepared.as_bytes().is_empty() {
+        return Err(CommandError::Syntax);
+    }
+    String::from_utf8(prepared.as_bytes().to_vec()).map_err(|_| CommandError::BadCharacter)
+}
+
 /// Whether `arg` may be written as one argument. `space` allows SP, `utf8` allows non-ASCII UTF-8.
 fn check(arg: &[u8], space: bool, utf8: bool) -> Result<(), CommandError> {
     if arg.is_empty() {
@@ -282,6 +296,24 @@ impl Command {
             Self::Utf8 => Verb::Utf8,
             Self::Lang(_) => Verb::Lang,
         }
+    }
+
+    /// The command with the name of `USER` and `APOP` and the string of `PASS` prepared with `SASLprep` as query
+    /// strings (RFC 6856 section 2.2), for a session where UTF-8 is permitted in them. Others are unchanged.
+    pub(crate) fn prepared(self) -> Result<Self, CommandError> {
+        Ok(match self {
+            Self::User(name) => Self::User(query(&name)?),
+            Self::Pass(password) => {
+                let password = core::str::from_utf8(password.expose())
+                    .map_err(|_| CommandError::BadCharacter)?;
+                Self::Pass(Secret::new(query(password)?))
+            }
+            Self::Apop { name, digest } => Self::Apop {
+                name: query(&name)?,
+                digest,
+            },
+            other => other,
+        })
     }
 
     /// Parse a command line without its CRLF. `utf8` accepts non-ASCII UTF-8 in the arguments of `USER`, `PASS`

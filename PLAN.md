@@ -10,7 +10,7 @@ third-party stack.
 ## Shape
 
 One crate, `pop3kit`: `no_std` + `alloc`, `unsafe` forbidden, no third-party dependency, no I/O. The caller moves
-octets and supplies TLS, digests, timestamps and the decision who may log in. Line framing, dot-stuffing and base64
+octets and supplies TLS, timestamps and the decision who may log in. Line framing, dot-stuffing and base64
 come from `mxkit-core`, the SASL mechanisms from `mxkit-sasl`.
 
 | Module | Holds |
@@ -40,6 +40,9 @@ come from `mxkit-core`, the SASL mechanisms from `mxkit-sasl`.
   `mxkit-sasl` and asks it again at `+OK`; `Client::send` leaves them to the caller. POP3 sends no data with success, so
   a mechanism's last message is a challenge answered with an empty line. The server peer leaves the mechanism to its
   caller. A SASL security layer is not implemented, so a caller must not negotiate one.
+- **APOP and UTF-8.** The digest (cargo feature `apop`) is MD5 from `cryptokit` over the timestamp and the secret
+  prepared as a stored string. Where `UTF8 USER` is announced, `USER`, `PASS` and the `APOP` name are prepared as query
+  strings on both sides, with `mxkit-sasl`'s SASLprep.
 - **Clear text.** Password commands, and `AUTH` with PLAIN, LOGIN or OAUTHBEARER, are refused without TLS unless the
   caller allows them, and the server does not announce those mechanisms in clear text.
 - **Secrets.** Passwords and exchange lines are `Secret`, hidden from `Debug`; the sessions' `Debug` leaves the
@@ -61,5 +64,5 @@ come from `mxkit-core`, the SASL mechanisms from `mxkit-sasl`.
 
 ## Ladder
 
-`ROADMAP.md` has the milestones M1 to M4; M1 is built, and of M2 and M3 SASL, pipelining, streaming and `LANG`. APOP
-digests, SASLprep, the TLS driver and interoperation are open.
+`ROADMAP.md` has the milestones M1 to M4; M1 and M2 are built, and of M3 pipelining, streaming and `LANG`. The TLS
+driver and interoperation are open.

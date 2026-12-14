@@ -26,6 +26,8 @@
 
 extern crate alloc;
 
+#[cfg(feature = "apop")]
+mod apop;
 mod client;
 mod command;
 mod error;

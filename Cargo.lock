@@ -22,6 +22,8 @@ dependencies = [
 name = "pop3kit"
 version = "0.1.0"
 dependencies = [
+ "cryptokit",
  "mxkit-core",
  "mxkit-sasl",
+ "pop3kit",
 ]

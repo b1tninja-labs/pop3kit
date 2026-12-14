@@ -2,18 +2,6 @@
 //! built.
 
 #[test]
-#[ignore = "pop3.auth.apop-digest"]
-fn apop_digest() {
-    unimplemented!()
-}
-
-#[test]
-#[ignore = "pop3.utf8.saslprep"]
-fn utf8_saslprep() {
-    unimplemented!()
-}
-
-#[test]
 #[ignore = "pop3.tls.driver"]
 fn tls_driver() {
     unimplemented!()

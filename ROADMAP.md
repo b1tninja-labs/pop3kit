@@ -64,8 +64,8 @@ path is in place; the first milestone was built alongside it.
 | Status | Obligation | Anchor | Test |
 |---|---|---|---|
 | [ok] | `pop3.auth.sasl`: drive AUTH with the mechanisms of `mxkit-sasl`, with the service name `pop` | RFC 5034 §4; RFC 4422 §3 | `crates/pop3kit/tests/client.rs::auth_sasl_mechanisms` |
-| [open] | `pop3.auth.apop-digest`: compute and verify the APOP digest from the timestamp and the shared secret (decision D1) | RFC 1939 §7 | `crates/pop3kit/tests/roadmap_stubs.rs::apop_digest` |
-| [open] | `pop3.utf8.saslprep`: prepare UTF-8 user names and passwords before USER, PASS and APOP (decision D2) | RFC 6856 §2.2 | `crates/pop3kit/tests/roadmap_stubs.rs::utf8_saslprep` |
+| [ok] | `pop3.auth.apop-digest`: compute and verify the APOP digest from the timestamp and the shared secret, behind the `apop` feature (decision D1) | RFC 1939 §7; RFC 6856 §2.2 | `crates/pop3kit/tests/codec.rs::apop_digest` |
+| [ok] | `pop3.utf8.saslprep`: prepare UTF-8 user names and passwords before USER, PASS and APOP, client and server (decision D2) | RFC 6856 §2.2 | `crates/pop3kit/tests/server.rs::utf8_saslprep` |
 
 ## M3: pipelining, streaming and transport
 
@@ -84,12 +84,12 @@ path is in place; the first milestone was built alongside it.
 
 ## Open owner decisions
 
-- **D1. APOP digest.** APOP needs MD5 and no dependency is allowed. Today the caller supplies the 16 octets.
-  Recommendation: keep it so; do not write MD5 here. Add a helper only if a first-party crate provides MD5 for another
-  reason.
-- **D2. SASLprep.** RFC 6856 §2.2 asks for it (SHOULD for USER and PASS with `UTF8 USER`, MUST for APOP). It is a table
-  driven profile that SASL needs too. Recommendation: put it in `mxkit-sasl` if anywhere, and until then send names
-  as given and say so.
+- **D1. APOP digest (built 2026-12-13).** No MD5 is written here. `cryptokit` provides it, opt-in, so
+  `ApopDigest::compute` and `matches` are behind the cargo feature `apop`, off by default. Without it the caller
+  supplies the 16 octets as before.
+- **D2. SASLprep (built 2026-12-13).** It is in `mxkit-sasl`. The client prepares `USER`, `PASS` and the `APOP` name
+  when the server announces `UTF8 USER`; a server configured to announce it prepares what it receives; the APOP
+  digest prepares the secret.
 - **D3. TLS driver.** The library is sans-I/O. Recommendation: a second crate, `pop3kit-client`, over `tlskit`, only
   when a consumer exists.
 - **D4. Cleartext default.** The client and server refuse password commands without TLS unless told otherwise, which

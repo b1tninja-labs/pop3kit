@@ -8,9 +8,19 @@ description = "Sans-I/O POP3 client and server protocol library in Rust."
 readme = "../../README.md"
 publish = false
 
+[features]
+# The APOP digest. It is MD5, which cryptokit keeps opt-in; off unless asked for.
+apop = ["dep:cryptokit", "cryptokit/md5"]
+
 [dependencies]
+# MD5 and the constant-time comparison for APOP.
+cryptokit = { path = "../../../cryptokit", version = "0.1.0", default-features = false, optional = true }
 mxkit-core = { path = "../../../mxkit/crates/mxkit-core", version = "0.1.0" }
 mxkit-sasl = { path = "../../../mxkit/crates/mxkit-sasl", version = "0.1.0" }
+
+[dev-dependencies]
+# The crate's own tests run with every feature, so that plain `cargo test` covers them.
+pop3kit = { path = ".", features = ["apop"] }
 
 [lints]
 workspace = true

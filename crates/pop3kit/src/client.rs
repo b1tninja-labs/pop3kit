@@ -408,6 +408,8 @@ impl Client {
             .capabilities
             .as_ref()
             .is_some_and(Capabilities::utf8_user);
+        // RFC 6856 section 2.2: where UTF-8 is permitted, it is sent prepared.
+        let command = if utf8 { command.prepared()? } else { command };
         let pending = if let Command::Auth { mechanism, initial } = command {
             let deferred = self.encode_auth(mechanism, initial)?;
             Pending::Auth(Auth {

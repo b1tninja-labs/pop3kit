@@ -684,6 +684,16 @@ impl Server {
             self.err("command not permitted");
             return Ok(None);
         }
+        // RFC 6856 section 2.2: a server that announces UTF8 USER prepares the names and passwords it is sent.
+        let command = if self.config.utf8 {
+            let Ok(command) = command.prepared() else {
+                self.err("syntax error");
+                return Ok(None);
+            };
+            command
+        } else {
+            command
+        };
         let cleartext_ok = self.config.tls_active || self.config.allow_cleartext_auth;
         match command {
             Command::Quit => return Ok(Some(self.quit())),

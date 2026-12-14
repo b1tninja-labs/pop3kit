@@ -364,3 +364,62 @@ fn capabilities_are_typed() {
     assert!(Capability::new("SASL", &["a b"]).encode().is_err());
     assert!(Capability::new("A\r\n.", &[]).encode().is_err());
 }
+
+#[test]
+fn apop_digest() {
+    // RFC 1939 section 7.
+    let stamp = b"<1896.697170952@dbc.mtview.ca.us>";
+    assert_eq!(ApopDigest::compute(stamp, "tanstaaf"), Ok(DIGEST));
+    assert!(DIGEST.matches(stamp, "tanstaaf"));
+    assert!(!DIGEST.matches(stamp, "tanstaag"));
+    assert!(!DIGEST.matches(b"<1896.697170953@dbc.mtview.ca.us>", "tanstaaf"));
+    for at in 0..16 {
+        let mut other = DIGEST;
+        other.0[at] ^= 1;
+        assert!(!other.matches(stamp, "tanstaaf"));
+    }
+
+    // RFC 6856 section 2.2: the secret is prepared, as a stored string, so spellings agree.
+    let composed = ApopDigest::compute(stamp, "caf\u{e9} IX").unwrap();
+    assert!(composed.matches(stamp, "cafe\u{301}\u{a0}\u{2168}"));
+    assert!(!composed.matches(stamp, "cafe IX"));
+
+    for bad in [
+        &b""[..],
+        b"<>",
+        b"1896@h",
+        b"<a b@h>",
+        b"<a@h>\r\n",
+        b"x <a@h>",
+        b"<a@h> ",
+        b"<a\0@h>",
+    ] {
+        assert_eq!(
+            ApopDigest::compute(bad, "s"),
+            Err(CommandError::Syntax),
+            "{bad:?}"
+        );
+    }
+    let long = format!("<{}@h>", "a".repeat(600));
+    assert_eq!(
+        ApopDigest::compute(long.as_bytes(), "s"),
+        Err(CommandError::TooLong)
+    );
+    assert_eq!(ApopDigest::compute(stamp, ""), Err(CommandError::Syntax));
+    assert_eq!(
+        ApopDigest::compute(stamp, "\u{ad}"),
+        Err(CommandError::Syntax)
+    );
+    for secret in ["a\r\n", "a\0", "\u{627}1", "a\u{1f600}"] {
+        assert_eq!(
+            ApopDigest::compute(stamp, secret),
+            Err(CommandError::BadCharacter),
+            "{secret:?}"
+        );
+        assert!(!DIGEST.matches(stamp, secret));
+    }
+    assert_eq!(
+        ApopDigest::compute(stamp, &"a".repeat(1025)),
+        Err(CommandError::TooLong)
+    );
+}

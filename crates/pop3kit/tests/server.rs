@@ -6,8 +6,8 @@ use pop3kit::sasl::{
     ScramServer,
 };
 use pop3kit::{
-    Client, ClientConfig, Command, Event, Language, LanguageError, Limits, Message, ProtocolError,
-    Request, Secret, Server, ServerConfig, ServerError, SourceError, State,
+    ApopDigest, Client, ClientConfig, Command, Event, Language, LanguageError, Limits, Message,
+    ProtocolError, Request, Secret, Server, ServerConfig, ServerError, SourceError, State,
 };
 
 const FIRST: &str = "Subject: one\r\n\r\n.dot\r\nline two\r\nline three\r\n";
@@ -904,4 +904,98 @@ fn a_client_lists_and_chooses_a_language() {
         exchange(&mut client, &mut server, 1)[..],
         [Event::Ok(..)]
     ));
+}
+
+#[test]
+fn utf8_saslprep() {
+    let utf8 = || ServerConfig {
+        utf8: true,
+        apop_timestamp: Some("<1@h>".into()),
+        ..cleartext()
+    };
+    let password = |name: &str, password: &str| {
+        Some(Request::Password {
+            name: name.into(),
+            password: Secret::new(password),
+        })
+    };
+
+    // The server prepares what it is sent (RFC 6856 section 2.2), as query strings.
+    let mut peer = server(utf8());
+    let request = send(
+        &mut peer,
+        "USER Jose\u{301}\r\nPASS \u{2168}\u{3000}I\u{ad}X \u{221}\r\n",
+    );
+    assert_eq!(request.unwrap(), password("Jos\u{e9}", "IX IX \u{221}"));
+    let mut peer = server(utf8());
+    let request = send(
+        &mut peer,
+        "APOP \u{aa} 00000000000000000000000000000000\r\n",
+    )
+    .unwrap();
+    assert!(matches!(request, Some(Request::Apop { name, .. }) if name == "a"));
+
+    // Prohibited output, mixed directions and what prepares to nothing are refused.
+    for line in [
+        "USER a\u{202e}",
+        "USER \u{627}1",
+        "USER \u{ad}",
+        "APOP \u{e000} 00000000000000000000000000000000",
+    ] {
+        let mut peer = server(utf8());
+        assert_eq!(send(&mut peer, &format!("{line}\r\n")), Ok(None));
+        assert!(output(&mut peer).starts_with("-ERR "), "{line:?}");
+    }
+    let mut peer = server(utf8());
+    assert_eq!(send(&mut peer, "USER u\r\nPASS a\u{7f}b\r\n"), Ok(None));
+    assert!(output(&mut peer).ends_with("-ERR syntax error\r\n"));
+    peer.receive(b"USER u\r\nPASS \xff\r\n");
+    assert_eq!(peer.poll(), Ok(None));
+    assert!(output(&mut peer).ends_with("-ERR syntax error\r\n"));
+
+    // The client sends the prepared form, once the server has announced UTF8 USER.
+    let mut client = Client::new(ClientConfig {
+        tls_active: true,
+        ..ClientConfig::default()
+    });
+    client.receive(b"+OK hi\r\n");
+    client.poll().unwrap();
+    client.send(Command::Capa).unwrap();
+    client.receive(b"+OK\r\nUTF8 USER\r\n.\r\n");
+    client.poll().unwrap();
+    let _ = client.take_output();
+    for refused in [
+        "a\u{202e}",
+        "\u{627}1",
+        "a\u{3000}b",
+        "a\r\nDELE 1",
+        "a\u{2028}b",
+    ] {
+        assert!(
+            client.send(Command::User(refused.into())).is_err(),
+            "{refused:?}"
+        );
+    }
+    assert!(client.send(Command::User("\u{ad}".into())).is_err());
+    assert_eq!(client.take_output(), b"");
+    client.send(Command::User("Jose\u{301}".into())).unwrap();
+    assert_eq!(client.take_output(), "USER Jos\u{e9}\r\n".as_bytes());
+    client.receive(b"+OK\r\n");
+    client.poll().unwrap();
+    client
+        .send(Command::Pass(Secret::new("\u{2168}\u{a0}x")))
+        .unwrap();
+    assert_eq!(client.take_output(), b"PASS IX x\r\n");
+    client.receive(b"-ERR no\r\n");
+    client.poll().unwrap();
+    client
+        .send(Command::Apop {
+            name: "\u{ff41}".into(),
+            digest: ApopDigest([0; 16]),
+        })
+        .unwrap();
+    assert_eq!(
+        client.take_output(),
+        format!("APOP a {}\r\n", "0".repeat(32)).as_bytes()
+    );
 }

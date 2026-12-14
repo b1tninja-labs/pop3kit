@@ -7,7 +7,9 @@ authority on sequencing; `../ROADMAP.md` governs the work itself.
 
 ## Depends on
 
-- `mxkit-core` (path). Proposed, not yet used: `mxkit-sasl` for AUTH, `tlskit` for STLS in an I/O driver.
+- `mxkit-core` and `mxkit-sasl` (path), the latter for AUTH and SASLprep.
+- `cryptokit` (path), only with the `apop` feature, for MD5.
+- Proposed, not yet used: `tlskit` for STLS in an I/O driver.
 
 ## Consumed by
 
