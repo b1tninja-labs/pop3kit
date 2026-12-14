@@ -98,7 +98,8 @@ impl TrustAnchors {
         })
     }
 
-    /// Take the `CERTIFICATE` blocks of a PEM text, as [`from_der`](Self::from_der).
+    /// Take the `CERTIFICATE` blocks of a PEM text, as [`from_der`](Self::from_der). Text outside the blocks, such as
+    /// the names in a system's bundle, is passed over (RFC 7468 section 5.2).
     ///
     /// # Errors
     ///
@@ -107,7 +108,8 @@ impl TrustAnchors {
         if text.len() as u64 > MAX_ANCHOR_TEXT {
             return Err(AnchorError::NotPem);
         }
-        let blocks = pem::parse_all(text).map_err(|_| AnchorError::NotPem)?;
+        let blocks =
+            pem::parse_all_with(text, pem::Mode::Lenient).map_err(|_| AnchorError::NotPem)?;
         Self::from_der(
             blocks
                 .iter()

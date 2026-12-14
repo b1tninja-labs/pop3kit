@@ -745,3 +745,14 @@ fn trust_anchors_are_never_empty() {
     let anchors = TrustAnchors::from_pem(&both).unwrap();
     assert_eq!((anchors.len(), anchors.skipped()), (2, 0));
 }
+
+#[test]
+fn explanatory_text_between_anchors_is_passed_over() {
+    // As the bundles that systems ship are written: a name above each certificate (RFC 7468 section 5.2).
+    let bundle = format!(
+        "# one\n{}\n# another\n{}",
+        read("ca.pem"),
+        read("other-ca.pem")
+    );
+    assert_eq!(TrustAnchors::from_pem(&bundle).unwrap().len(), 2);
+}
