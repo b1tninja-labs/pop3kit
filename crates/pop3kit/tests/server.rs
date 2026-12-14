@@ -284,7 +284,7 @@ fn exchange(client: &mut Client, server: &mut Server, chunk: usize) -> Vec<Event
                     server.accept().unwrap();
                 }
                 Request::Message { .. } => panic!("no message of this maildrop is streamed"),
-                Request::StartTls | Request::Quit { .. } => break,
+                Request::StartTls | Request::Quit { .. } | Request::Update { .. } => break,
             }
         }
         for piece in server.take_output().chunks(chunk) {
@@ -1105,5 +1105,91 @@ fn pipelined_answers_wait_for_the_output_to_be_taken() {
         wanted.extend_from_slice(b"+OK\r\n+OK signing off\r\n");
         assert!(answers == wanted, "{command}");
         assert!(!server.paused(), "{command}");
+    }
+}
+
+#[test]
+fn a_maildrop_is_given_at_sign_in() {
+    let mut server = Server::new(cleartext(), Vec::new());
+    let _ = server.take_output();
+    assert_eq!(
+        server.accept_with(maildrop()),
+        Err(ServerError::NotAsked),
+        "no sign-in is waiting"
+    );
+    send(&mut server, "USER a\r\nPASS b\r\n").unwrap();
+    server.accept_with(maildrop()).unwrap();
+    let _ = server.take_output();
+    send(&mut server, "STAT\r\n").unwrap();
+    let size = FIRST.len() + SECOND.len();
+    assert_eq!(output(&mut server), format!("+OK 2 {size}\r\n"));
+}
+
+#[test]
+fn quit_is_answered_after_the_removal() {
+    let config = || ServerConfig {
+        confirm_update: true,
+        ..cleartext()
+    };
+    for (all_removed, answer) in [
+        (true, "+OK signing off\r\n"),
+        (false, "-ERR some deleted messages not removed\r\n"),
+    ] {
+        let mut server = logged_in(config());
+        assert_eq!(server.updated(true), Err(ServerError::NotAsked));
+        let request = send(&mut server, "DELE 2\r\nQUIT\r\nSTAT\r\n").unwrap();
+        assert_eq!(request, Some(Request::Update { removed: vec![2] }));
+        // Nothing says it went well before the caller has.
+        assert_eq!(output(&mut server), "+OK message deleted\r\n");
+        assert_eq!(server.poll(), Ok(None));
+        server.updated(all_removed).unwrap();
+        assert_eq!(output(&mut server), answer);
+        assert_eq!(server.updated(true), Err(ServerError::NotAsked));
+    }
+    // With nothing to remove there is nothing to wait for.
+    let mut server = logged_in(config());
+    let request = send(&mut server, "QUIT\r\n").unwrap();
+    assert_eq!(request, Some(Request::Quit { removed: vec![] }));
+    assert_eq!(output(&mut server), "+OK signing off\r\n");
+}
+
+#[test]
+fn eight_bit_content_is_sent_only_where_utf8_is_not_offered() {
+    let text = "Subject: x\r\n\r\ncaf\u{e9}\r\n";
+    let retr = |utf8, send_8bit, streamed: bool| {
+        let message = if streamed {
+            Message::streamed(text.len() as u64, "u").unwrap()
+        } else {
+            Message::new(text, "u").unwrap()
+        };
+        let config = ServerConfig {
+            utf8,
+            send_8bit,
+            ..cleartext()
+        };
+        let mut server = Server::new(config, vec![message]);
+        send(&mut server, "USER a\r\nPASS b\r\n").unwrap();
+        server.accept().unwrap();
+        let _ = server.take_output();
+        if send(&mut server, "RETR 1\r\n").unwrap().is_some() {
+            for line in text.split_inclusive('\n') {
+                if server.message_line(line.as_bytes()).is_err() {
+                    return (server.sends_non_ascii(), output(&mut server));
+                }
+            }
+            server.message_end().unwrap();
+        }
+        (server.sends_non_ascii(), output(&mut server))
+    };
+    for streamed in [false, true] {
+        let (sends, answer) = retr(false, true, streamed);
+        assert!(sends);
+        assert_eq!(answer, format!("+OK message follows\r\n{text}.\r\n"));
+        // RFC 6856 section 2.1 holds for a server that offers UTF8, whatever else it is told.
+        for (utf8, send_8bit) in [(true, true), (true, false), (false, false)] {
+            let (sends, answer) = retr(utf8, send_8bit, streamed);
+            assert!(!sends);
+            assert!(!answer.contains('\u{e9}'), "{answer}");
+        }
     }
 }

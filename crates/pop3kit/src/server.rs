@@ -1,5 +1,6 @@
-//! A small server engine over a maildrop of messages held in memory or streamed from the caller, enough to be the
-//! peer of a client in a test. It answers the transaction commands itself and leaves who may log in to the caller.
+//! A small server engine over a maildrop of messages held in memory or streamed from the caller: the peer of a client
+//! in a test, and the protocol of `pop3kit-server`. It answers the transaction commands itself and leaves who may
+//! log in, what the maildrop holds and what is removed from it to the caller.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -160,6 +161,14 @@ pub struct ServerConfig {
     pub languages: Vec<Language>,
     /// Bounds on what the client may send.
     pub limits: Limits,
+    /// Send message content that is not ASCII, as it is, to a client that has not sent `UTF8`. It applies only
+    /// when [`utf8`](Self::utf8) is off: a server that offers `UTF8` must not (RFC 6856 section 2.1), and one that
+    /// does not offer it is a plain RFC 1939 server, whose user would otherwise never see such mail.
+    pub send_8bit: bool,
+    /// Leave the answer to a `QUIT` that removes messages to the caller: [`Request::Update`], answered with
+    /// [`Server::updated`]. Without it the server answers `+OK` at once, which is right only for a maildrop that
+    /// cannot fail to remove.
+    pub confirm_update: bool,
 }
 
 /// Something only the caller can decide or do.
@@ -200,6 +209,12 @@ pub enum Request {
     },
     /// `STLS` was answered `+OK`. Send the output, handshake, then call [`Server::tls_established`].
     StartTls,
+    /// The update state of RFC 1939 section 6, with [`ServerConfig::confirm_update`]: remove these messages, then
+    /// say how it went with [`Server::updated`], send the output and close. `QUIT` is not answered until then.
+    Update {
+        /// The numbers of the messages to remove.
+        removed: Vec<u32>,
+    },
     /// `QUIT` was answered; send the output and close.
     Quit {
         /// The numbers of the messages removed; empty unless the session was in the transaction state.
@@ -273,6 +288,8 @@ enum Waiting {
     ClientResponse(usize),
     /// The caller sends a message.
     Source(Sending),
+    /// The caller removes messages.
+    Update,
 }
 
 /// How far a streamed message has got.
@@ -295,7 +312,7 @@ impl Sending {
     }
 }
 
-/// A POP3 server session without I/O, holding its maildrop in memory.
+/// A POP3 server session without I/O.
 pub struct Server {
     config: ServerConfig,
     /// Each message and whether it is marked deleted.
@@ -465,6 +482,47 @@ impl Server {
         Ok(())
     }
 
+    /// Accept the login as [`accept`](Self::accept) does, with `maildrop` in place of the one the session was made
+    /// with: a server learns whose messages to serve only now.
+    ///
+    /// # Errors
+    ///
+    /// [`ServerError::NotAsked`] when no login is waiting.
+    pub fn accept_with(&mut self, maildrop: Vec<Message>) -> Result<(), ServerError> {
+        if !matches!(self.waiting, Waiting::Decision(_)) {
+            return Err(ServerError::NotAsked);
+        }
+        self.maildrop = maildrop.into_iter().map(|m| (m, false)).collect();
+        self.accept()
+    }
+
+    /// Answer `QUIT` after [`Request::Update`]: `+OK` when every message was removed, else `-ERR` (RFC 1939
+    /// section 6).
+    ///
+    /// # Errors
+    ///
+    /// [`ServerError::NotAsked`] without such a request.
+    pub fn updated(&mut self, all_removed: bool) -> Result<(), ServerError> {
+        if !matches!(self.waiting, Waiting::Update) {
+            return Err(ServerError::NotAsked);
+        }
+        self.waiting = Waiting::Command;
+        if all_removed {
+            self.ok("signing off");
+        } else {
+            self.err("some deleted messages not removed");
+        }
+        Ok(())
+    }
+
+    /// Whether non-ASCII message content may be sent now: the client is in UTF-8 mode, or
+    /// [`ServerConfig::send_8bit`] applies. A caller that streams a message can ask before it starts, and refuse
+    /// with [`message_unavailable`](Self::message_unavailable) what [`message_line`](Self::message_line) would.
+    #[must_use]
+    pub fn sends_non_ascii(&self) -> bool {
+        self.utf8 || (self.config.send_8bit && !self.config.utf8)
+    }
+
     /// Refuse the login with this text, which may begin with a response code such as `[AUTH]` or `[IN-USE]`.
     ///
     /// # Errors
@@ -520,7 +578,7 @@ impl Server {
         else {
             return Err(self.source_failed(SourceError::Line));
         };
-        if !self.utf8 && !line.is_ascii() {
+        if !self.sends_non_ascii() && !line.is_ascii() {
             return Err(self.source_failed(SourceError::NotAscii));
         }
         sending.sent = sending.sent.saturating_add(line.len() as u64);
@@ -838,6 +896,10 @@ impl Server {
         }
         self.phase = Phase::Closed;
         self.input = LineBuffer::new();
+        if self.config.confirm_update && !removed.is_empty() {
+            self.waiting = Waiting::Update;
+            return Request::Update { removed };
+        }
         self.ok("signing off");
         Request::Quit { removed }
     }
@@ -982,7 +1044,7 @@ impl Server {
                     .to_vec();
                 let non_ascii = streamed.map_or(!data.is_ascii(), |s| s.non_ascii);
                 // RFC 6856 sections 2.1 and 5: non-ASCII content needs UTF-8 mode.
-                if !self.utf8 && non_ascii {
+                if !self.sends_non_ascii() && non_ascii {
                     self.err("[UTF8] message needs UTF-8 mode");
                 } else if let Some(streamed) = streamed {
                     self.waiting = Waiting::Source(Sending {

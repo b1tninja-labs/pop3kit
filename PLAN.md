@@ -22,7 +22,20 @@ The driver crate, `pop3kit-client`, is for a caller that wants the sockets and T
 | `response` | status lines (512 octets), response codes, `AUTH` continuations, the APOP timestamp |
 | `listing` | `Stat`, scan and unique-id listings, capabilities |
 | `client` | the client session: commands in, events out, in order |
-| `server` | a small server, the test peer; messages in memory or streamed from the caller |
+| `server` | a small server: the test peer and the protocol of `pop3kit-server`; messages in memory or streamed |
+
+A second driver crate, `pop3kit-server`, is the other end: sockets, TLS over `tlskit`, limits and a configuration
+file around `Server`, with who may sign in and where mail lives supplied by the `Identity` and `MailStore` traits of
+`mxkit-host`. The users file and the delivery store of `smtpkit-server` are its first implementations of them.
+
+| `pop3kit-server` module | Holds |
+|---|---|
+| `config` | the settings file, strict and bounded; loopback unless told otherwise |
+| `host` | the listeners and a thread a connection |
+| `session` | one connection: TLS, `STLS`, sign-in, streaming, the update state |
+| `message` | whether a stored message can be sent, and its lines, one bounded line at a time |
+| `guard` | connections and failed sign-ins counted by address, in bounded memory |
+| `tls` | the certificate and the TLS server engine |
 
 | `pop3kit-client` module | Holds |
 |---|---|
@@ -65,7 +78,8 @@ The driver crate, `pop3kit-client`, is for a caller that wants the sockets and T
   forged; a refusal is final. Every wait is bounded: all before TLS by one deadline, each event, each whole answer, and
   the size of a message. Revocation is not checked. A self-signed server certificate is refused even when it is given
   as an anchor. TLS 1.2 is the lowest version.
-- **Server.** It answers the transaction commands itself and asks the caller about logins, TLS and streamed messages.
+- **Server.** It answers the transaction commands itself and asks the caller about logins, TLS, streamed messages and,
+  with `confirm_update`, removals.
   A message held in memory is written whole into the output buffer, once for each pipelined `RETR`, which is enough for
   a test peer. A streamed one is written as its lines are given, and nothing else is read meanwhile. Its size is
   declared beforehand, so a short or faulty source is detected and the answer is left unfinished rather than passed
@@ -75,7 +89,7 @@ The driver crate, `pop3kit-client`, is for a caller that wants the sockets and T
 
 - POP2, and the obsolete `AUTH` forms of RFC 1734.
 - POP URLs (RFC 2384) and SRV discovery (RFC 6186): the caller chooses the server.
-- Storing a maildrop, locking it, expiry policy.
+- Storing a maildrop, locking it, expiry policy: `mxkit-host`'s, which `pop3kit-server` calls.
 - Parsing message contents (`mxkit-message`).
 
 ## Ladder

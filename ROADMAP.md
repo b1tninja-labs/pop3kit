@@ -14,6 +14,7 @@ projects; the row id leads the Obligation cell and the milestone is its heading.
 | M2 | authentication helpers: SASL mechanisms, APOP, UTF-8 name preparation |
 | M3 | pipelining, a streaming server, an I/O driver with TLS |
 | M4 | a run against a real server |
+| M5 | a server host: `pop3kit-server`, for the mail `smtpkit-server` delivered |
 
 ## Order across the mail family
 
@@ -89,8 +90,47 @@ path is in place; the first milestone was built alongside it.
 |---|---|---|---|
 | [open] | `pop3.interop.server`: an opted-in test against a locally run POP3 server, with its version recorded | RFC 1939 | `crates/pop3kit/tests/roadmap_stubs.rs::interop_with_a_real_server` |
 
+## M5: a server host
+
+`pop3kit-server` serves the mail `smtpkit-server` delivered.
+
+| Status | Obligation | Anchor | Test |
+|---|---|---|---|
+| [ok] | `pop3.server.late-maildrop`: the maildrop can be given when the sign-in is accepted | RFC 1939 §4 | `crates/pop3kit/tests/server.rs::a_maildrop_is_given_at_sign_in` |
+| [ok] | `pop3.server.update-report`: a caller can answer QUIT after it has removed the messages, with -ERR when it could not | RFC 1939 §6 | `crates/pop3kit/tests/server.rs::quit_is_answered_after_the_removal` |
+| [ok] | `pop3.server.eight-bit`: non-ASCII content goes to a client outside UTF-8 mode only from a server that does not offer UTF8 and is told to send it | RFC 6856 §2.1; RFC 1939 §11 | `crates/pop3kit/tests/server.rs::eight_bit_content_is_sent_only_where_utf8_is_not_offered` |
+| [ok] | `pop3.host.read-delete`: mail in the delivery store is listed, sent octet for octet and removed, only at QUIT | RFC 1939 §5, §6; `smtpkit/docs/store.md` | `crates/pop3kit-server/tests/server.rs::delivered_mail_is_read_and_deleted` |
+| [ok] | `pop3.host.stls`: STLS protects the sign-in, and none is offered before it | RFC 2595 §4; RFC 5034 §4 | `crates/pop3kit-server/tests/server.rs::stls_protects_the_sign_in` |
+| [ok] | `pop3.host.stls-injection`: what is pipelined behind STLS is never run | RFC 2595 §4; AGENTS.md invariant 6 | `crates/pop3kit-server/tests/server.rs::what_is_piped_behind_stls_is_never_run` |
+| [ok] | `pop3.host.cleartext`: a password outside TLS is refused unless the configuration allows it | RFC 8314 §4.1; RFC 5034 §4 | `crates/pop3kit-server/tests/server.rs::a_password_outside_tls_needs_the_setting` |
+| [ok] | `pop3.host.cleartext-loopback`: that setting is taken only with loopback clear-text listeners | RFC 8314 §4.1 | `crates/pop3kit-server/tests/server.rs::cleartext_passwords_are_only_for_loopback` |
+| [ok] | `pop3.host.config`: an unknown key or bad value is refused by line, and the default listener is loopback | AGENTS.md invariant 4; RFC 8314 §3.1 | `crates/pop3kit-server/tests/server.rs::the_settings_are_read_strictly_and_listen_on_loopback_by_default` |
+| [ok] | `pop3.host.lock`: one session holds a maildrop, and a session that ends without QUIT removes nothing | RFC 1939 §4, §6; RFC 2449 §8.1.2 | `crates/pop3kit-server/tests/server.rs::one_session_at_a_time_holds_the_maildrop_and_only_quit_removes` |
+| [ok] | `pop3.host.uidl`: unique-ids last across restarts and are not reused | RFC 1939 §7 (erratum 529) | `crates/pop3kit-server/tests/server.rs::unique_ids_last_across_restarts_and_are_not_reused` |
+| [ok] | `pop3.host.unsendable`: a stored message with a bare CR or LF or no final CRLF is refused and can be deleted | RFC 1939 §3; AGENTS.md invariant 4 | `crates/pop3kit-server/tests/server.rs::what_cannot_be_sent_is_refused_and_can_be_deleted` |
+| [ok] | `pop3.host.lines`: what can be sent is told from what cannot, holding one bounded line | AGENTS.md invariant 4 | `crates/pop3kit-server/src/message.rs::only_whole_crlf_lines_are_sent` |
+| [ok] | `pop3.host.line-bound`: a stored line over 1 MiB is not sent, and no more than that is held | AGENTS.md invariant 4 | `crates/pop3kit-server/src/message.rs::a_line_is_bounded` |
+| [ok] | `pop3.host.eight-bit`: 8-bit content is sent as delivered, and refused outside UTF-8 mode when UTF8 is offered | RFC 6856 §2.1, §5 | `crates/pop3kit-server/tests/server.rs::eight_bit_mail_is_sent_as_it_is_unless_utf8_is_offered` |
+| [ok] | `pop3.host.auth`: AUTH PLAIN signs a user in as no one else | RFC 4616 §2; RFC 5034 §4 | `crates/pop3kit-server/tests/server.rs::auth_plain_signs_in_as_oneself_only` |
+| [ok] | `pop3.host.failures`: failed sign-ins are bounded on a connection and from an address | AGENTS.md invariant 4; RFC 3206 §5 | `crates/pop3kit-server/tests/server.rs::failed_sign_ins_are_bounded_on_a_connection_and_from_an_address` |
+| [ok] | `pop3.host.connections`: connections are bounded in all and from one address | AGENTS.md invariant 4 | `crates/pop3kit-server/tests/server.rs::connections_are_bounded` |
+| [ok] | `pop3.host.failure-window`: failures are forgotten after their window and successes are not counted | AGENTS.md invariant 4 | `crates/pop3kit-server/src/guard.rs::failures_last_a_window_and_successes_do_not_count` |
+| [ok] | `pop3.host.peers`: the addresses remembered are bounded | AGENTS.md invariant 4 | `crates/pop3kit-server/src/guard.rs::the_peers_remembered_are_bounded` |
+| [ok] | `pop3.host.idle`: an idle session is closed without a response and removes nothing | RFC 1939 §3 | `crates/pop3kit-server/tests/server.rs::an_idle_session_is_closed_without_a_word_and_removes_nothing` |
+| [ok] | `pop3.host.login-time`: a client that does not sign in in time is closed, however busy | AGENTS.md invariant 4 | `crates/pop3kit-server/tests/server.rs::a_client_that_does_not_sign_in_is_closed_however_busy` |
+| [ok] | `pop3.host.long-line`: an over-long command line ends the connection | RFC 2449 §4 | `crates/pop3kit-server/tests/server.rs::an_over_long_line_ends_the_connection` |
+| [ok] | `pop3.host.pipelining`: pipelined answers past the output bound all arrive in order | RFC 2449 §6.6 | `crates/pop3kit-server/tests/server.rs::pipelined_answers_past_the_output_bound_all_arrive` |
+| [ok] | `pop3.host.stream`: a message is read from the store as the client takes it | AGENTS.md invariant 4 | `crates/pop3kit-server/tests/server.rs::a_large_message_is_read_as_it_is_sent` |
+
 ## Open owner decisions
 
+- **D5. 8-bit mail for a client that did not send `UTF8` (built 2026-12-14).** `pop3kit-server` does not offer `UTF8`
+  by default and sends content as it was delivered, so that a client without RFC 6856 can read it, headers in UTF-8
+  included. With `utf8 on` it offers the extension and refuses such a message outside UTF-8 mode, as RFC 6856 §2.1
+  requires. Recommendation: keep the default.
+- **D6. Time to sign in.** `login-timeout`, 60 s, closes a connection that has not signed in, busy or not. RFC 1939 §3
+  asks an inactivity timer to run 10 minutes or more; this is read as a different bound, and the idle timer defaults to
+  600 s. Recommendation: keep.
 - **D1. APOP digest (built 2026-12-13).** No MD5 is written here. `cryptokit` provides it, opt-in, so
   `ApopDigest::compute` and `matches` are behind the cargo feature `apop`, off by default. Without it the caller
   supplies the 16 octets as before.

@@ -38,6 +38,15 @@ name = "mxkit-core"
 version = "0.1.0"
 
 [[package]]
+name = "mxkit-host"
+version = "0.1.0"
+dependencies = [
+ "cryptokit 0.1.0",
+ "mxkit-core",
+ "mxkit-sasl",
+]
+
+[[package]]
 name = "mxkit-sasl"
 version = "0.1.0"
 dependencies = [
@@ -73,6 +82,19 @@ dependencies = [
  "tlskit-io",
  "tlskit-pki",
  "x509kit",
+]
+
+[[package]]
+name = "pop3kit-server"
+version = "0.1.0"
+dependencies = [
+ "mxkit-core",
+ "mxkit-host",
+ "pop3kit",
+ "pop3kit-client",
+ "tlskit",
+ "tlskit-io",
+ "tlskit-pki",
 ]
 
 [[package]]

@@ -31,6 +31,14 @@ Read 2026-12-14 for the driver's check of the server's certificate:
 | 9846 | TLS 1.3 | Proposed Standard, obsoletes 8446 and 5246 | 1 verified (E.2, version negotiation; does not matter here), 5 reported. §4.5.1.2 read | the server's certificate must assert digitalSignature when it has a Key Usage extension | M3 |
 | 5246 | TLS 1.2 | obsoleted by 8446 and 9846 | lines of §7.4.2 read for this one rule | the same for ECDHE_RSA, the rule a TLS 1.2 handshake had | M3 |
 
+Read 2026-12-14 for the server host: RFC 1939 §3 to §8 and §11 (errata 529 and 8627 verified, 1088 held, 4852
+rejected), RFC 6856 §2.1 and §5, RFC 2449 §8.1.1 and §8.1.2, RFC 3206 §4 and §5, RFC 4616 §2, RFC 5034 §4,
+RFC 8314 §3 and §3.1, RFC 2595 §4. Taken from them: the lock at sign-in and removal only in the update state with
+`-ERR` when it fails; an inactivity timer closes without a response and removes nothing; `[IN-USE]`, `[AUTH]` and
+`[SYS/TEMP]`, `[SYS/PERM]`; unique-ids that persist and are not reused; no non-ASCII content outside UTF-8 mode from a
+server that offers `UTF8`. RFC 1939 §11 assumes messages of the Internet text format, so sending 8-bit content from a
+server without `UTF8` rests on no rule of these documents (ROADMAP D5).
+
 ## Status of USER/PASS and APOP
 
 - **USER and PASS** are optional commands of the current Internet Standard (RFC 1939 §7) and have a capability

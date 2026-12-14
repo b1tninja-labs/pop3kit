@@ -1,0 +1,739 @@
+//! The server on loopback, over the delivery store's layout, tried by `pop3kit-client` and, for what a client would
+//! never send, by hand. The certificates are those of `pop3kit-client`'s tests.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use mxkit_core::base64;
+use mxkit_host::{
+    Account, DirMailStore, Flags, Folder, Identity, Listing, MailStore, Maildrop, Mechanisms,
+    MessageId, ScramCredentials, ScramHash, StoreError, UsersFile, Verdict,
+};
+use pop3kit_client::pop3kit::{Command, Event, Secret, sasl::PlainClient};
+use pop3kit_client::{Connection, Options, Security, TrustAnchors};
+use pop3kit_server::{Host, Settings, StartError, StopHandle};
+
+const PASSWORD: &str = "test-only-password";
+const ALICE: &str = "alice@example.org";
+
+static NUMBER: AtomicU64 = AtomicU64::new(0);
+
+fn data(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../pop3kit-client/tests/data")
+        .join(name)
+}
+
+/// A delivery store, a state directory and a users file of two accounts.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "pop3kit-server-{}-{}-{nanos}",
+            std::process::id(),
+            NUMBER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(base.join("mail")).unwrap();
+        let line = |account: &str| {
+            let c = ScramCredentials::derive(ScramHash::Sha256, PASSWORD, &[5; 16], 4096).unwrap();
+            format!(
+                "{account} SCRAM-SHA-256 4096 {} {} {}\n",
+                base64::encode(c.salt()),
+                base64::encode(c.stored_key()),
+                base64::encode(c.server_key())
+            )
+        };
+        fs::write(base.join("users"), line(ALICE) + &line("bob@example.org")).unwrap();
+        Self(base)
+    }
+
+    fn settings(&self, extra: &str) -> Settings {
+        let base = self.0.display();
+        Settings::parse(&format!(
+            "listen-tls 127.0.0.1:0\nlisten 127.0.0.1:0\ntls-certificate {}\ntls-key {}\n\
+             users {base}/users\nstore {base}/mail\nstate {base}/state\n{extra}",
+            data("leaf.pem").display(),
+            data("leaf.key").display(),
+        ))
+        .unwrap()
+    }
+
+    fn mailbox(&self) -> PathBuf {
+        self.0
+            .join("mail")
+            .join("example.org")
+            .join("alice")
+            .join("new")
+    }
+
+    /// A message as the writer of the store names it.
+    fn deliver(&self, seconds: u64, content: &[u8]) -> PathBuf {
+        fs::create_dir_all(self.mailbox()).unwrap();
+        let path = self.mailbox().join(format!("{seconds:012}.000000000.7.0"));
+        fs::write(&path, content).unwrap();
+        path
+    }
+
+    fn users(&self) -> Arc<UsersFile> {
+        Arc::new(UsersFile::open(self.0.join("users")).unwrap())
+    }
+
+    fn store(&self) -> DirMailStore {
+        DirMailStore::open(self.0.join("mail"), self.0.join("state")).unwrap()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A running server, stopped when dropped.
+struct Running {
+    tls: SocketAddr,
+    stls: SocketAddr,
+    stop: StopHandle,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Running {
+    fn start(scratch: &Scratch, extra: &str) -> Self {
+        Self::with(
+            scratch.settings(extra),
+            scratch.users(),
+            Arc::new(scratch.store()),
+        )
+    }
+
+    fn with(settings: Settings, identity: Arc<dyn Identity>, store: Arc<dyn MailStore>) -> Self {
+        let host = Host::bind(settings, identity, store).unwrap();
+        let addresses = host.local_addrs().unwrap();
+        assert!(addresses[0].1 && !addresses[1].1);
+        let stop = host.stop_handle();
+        Self {
+            tls: addresses[0].0,
+            stls: addresses[1].0,
+            stop,
+            thread: Some(thread::spawn(move || host.run())),
+        }
+    }
+
+    fn connect(&self, security: Security) -> Connection {
+        let anchors = TrustAnchors::from_pem_file(&data("ca.pem")).unwrap();
+        let mut options = Options::new(anchors);
+        options.handshake_timeout = Duration::from_secs(30);
+        options.reply_timeout = Duration::from_secs(30);
+        let port = match security {
+            Security::Implicit => self.tls.port(),
+            Security::Stls => self.stls.port(),
+        };
+        Connection::connect("127.0.0.1", port, security, &options).unwrap()
+    }
+
+    fn signed_in(&self) -> Connection {
+        let mut pop = self.connect(Security::Implicit);
+        assert!(matches!(
+            sign_in(&mut pop, ALICE, PASSWORD),
+            Event::Authenticated(_)
+        ));
+        pop
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.stop.stop();
+        self.thread.take().unwrap().join().unwrap();
+    }
+}
+
+fn ask(pop: &mut Connection, command: Command) -> Event {
+    pop.send(command).unwrap();
+    pop.next_event().unwrap()
+}
+
+fn sign_in(pop: &mut Connection, name: &str, password: &str) -> Event {
+    assert!(matches!(
+        ask(pop, Command::User(name.into())),
+        Event::Ok(..)
+    ));
+    ask(pop, Command::Pass(Secret::new(password)))
+}
+
+fn refused(event: Event) -> String {
+    match event {
+        Event::Refused(_, reply) => String::from_utf8(reply.text).unwrap(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn uids(pop: &mut Connection) -> Vec<String> {
+    match ask(pop, Command::Uidl(None)) {
+        Event::UidListings(list) => list.into_iter().map(|l| l.uid).collect(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn count(pop: &mut Connection) -> u64 {
+    match ask(pop, Command::Stat) {
+        Event::Stat(stat) => stat.messages,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The message of an answer to `RETR` or `TOP` already sent.
+fn message(pop: &mut Connection) -> Result<Vec<u8>, String> {
+    let mut content = Vec::new();
+    loop {
+        match pop.next_event().unwrap() {
+            Event::MessageStart(_) => {}
+            Event::MessageData(line) => content.extend(line),
+            Event::MessageEnd => return Ok(content),
+            other => return Err(refused(other)),
+        }
+    }
+}
+
+fn retr(pop: &mut Connection, number: u32) -> Result<Vec<u8>, String> {
+    pop.send(Command::Retr(number)).unwrap();
+    message(pop)
+}
+
+/// A clear-text connection, by hand.
+struct Raw(BufReader<TcpStream>);
+
+impl Raw {
+    fn connect(address: SocketAddr) -> Self {
+        let stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        Self(BufReader::new(stream))
+    }
+
+    fn line(&mut self) -> String {
+        let mut line = String::new();
+        self.0.read_line(&mut line).unwrap();
+        line
+    }
+
+    fn send(&mut self, data: &[u8]) {
+        self.0.get_mut().write_all(data).unwrap();
+    }
+
+    fn say(&mut self, command: &str) -> String {
+        self.send(format!("{command}\r\n").as_bytes());
+        self.line()
+    }
+
+    /// Everything until the server closes. A reset is a close too.
+    fn rest(&mut self) -> String {
+        let mut out = Vec::new();
+        if let Err(e) = self.0.read_to_end(&mut out) {
+            assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset, "{e}");
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    fn sign_in(&mut self) {
+        assert!(self.line().starts_with("+OK"));
+        assert!(self.say(&format!("USER {ALICE}")).starts_with("+OK"));
+        assert!(self.say(&format!("PASS {PASSWORD}")).starts_with("+OK"));
+    }
+}
+
+const ONE: &[u8] = b"Subject: one\r\n\r\n.dot\r\n..two dots\r\nlast\r\n";
+const TWO: &[u8] = b"Subject: two\r\n\r\nbody\r\n";
+
+#[test]
+fn delivered_mail_is_read_and_deleted() {
+    let scratch = Scratch::new();
+    let first = scratch.deliver(1, ONE);
+    let second = scratch.deliver(2, TWO);
+    let server = Running::start(&scratch, "");
+    let mut pop = server.signed_in();
+    match ask(&mut pop, Command::Stat) {
+        Event::Stat(stat) => {
+            assert_eq!(stat.messages, 2);
+            assert_eq!(stat.octets, (ONE.len() + TWO.len()) as u64);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(retr(&mut pop, 1).unwrap(), ONE);
+    assert_eq!(retr(&mut pop, 2).unwrap(), TWO);
+    pop.send(Command::Top {
+        message: 1,
+        lines: 1,
+    })
+    .unwrap();
+    assert_eq!(message(&mut pop).unwrap(), b"Subject: one\r\n\r\n.dot\r\n");
+    assert!(matches!(ask(&mut pop, Command::Dele(1)), Event::Ok(..)));
+    // Nothing is removed before the update state.
+    assert!(first.exists());
+    pop.quit().unwrap();
+    assert!(!first.exists());
+    assert_eq!(fs::read(&second).unwrap(), TWO);
+    let mut pop = server.signed_in();
+    assert_eq!(count(&mut pop), 1);
+}
+
+#[test]
+fn stls_protects_the_sign_in() {
+    let scratch = Scratch::new();
+    scratch.deliver(1, TWO);
+    let server = Running::start(&scratch, "");
+    let mut pop = server.connect(Security::Stls);
+    assert!(matches!(
+        sign_in(&mut pop, ALICE, PASSWORD),
+        Event::Authenticated(_)
+    ));
+    assert_eq!(retr(&mut pop, 1).unwrap(), TWO);
+    pop.quit().unwrap();
+
+    let mut raw = Raw::connect(server.stls);
+    raw.line();
+    assert!(raw.say(&format!("USER {ALICE}")).starts_with("-ERR"));
+    assert!(raw.say("AUTH PLAIN").starts_with("-ERR"));
+}
+
+#[test]
+fn what_is_piped_behind_stls_is_never_run() {
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, "allow-cleartext-auth on\n");
+    let mut raw = Raw::connect(server.stls);
+    raw.line();
+    raw.send(format!("STLS\r\nUSER {ALICE}\r\nPASS {PASSWORD}\r\n").as_bytes());
+    // Neither the handshake nor the sign-in is begun.
+    assert_eq!(raw.rest(), "");
+}
+
+#[test]
+fn a_password_outside_tls_needs_the_setting() {
+    let scratch = Scratch::new();
+    scratch.deliver(1, TWO);
+    {
+        let server = Running::start(&scratch, "");
+        let mut raw = Raw::connect(server.stls);
+        raw.line();
+        assert!(raw.say(&format!("USER {ALICE}")).starts_with("-ERR"));
+    }
+    let server = Running::start(&scratch, "allow-cleartext-auth on\n");
+    let mut raw = Raw::connect(server.stls);
+    raw.sign_in();
+    assert!(raw.say("STAT").starts_with("+OK 1 "));
+}
+
+/// The setting is taken only when every clear-text listener is loopback, by the configuration and again at bind.
+#[test]
+fn cleartext_passwords_are_only_for_loopback() {
+    let base = "tls-certificate c\ntls-key k\nusers u\nstore s\nstate t\n";
+    for listen in ["0.0.0.0:110", "[::]:110", "192.0.2.1:110"] {
+        let text = format!("{base}allow-cleartext-auth on\nlisten {listen}\n");
+        assert_eq!(Settings::parse(&text).unwrap_err().line, 0, "{listen}");
+        assert!(Settings::parse(&format!("{base}listen {listen}\n")).is_ok());
+    }
+    for listen in ["127.0.0.1:110", "[::1]:110", "[::ffff:127.0.0.1]:110"] {
+        let text = format!("{base}allow-cleartext-auth on\nlisten {listen}\n");
+        assert!(Settings::parse(&text).is_ok(), "{listen}");
+    }
+    let scratch = Scratch::new();
+    let mut settings = scratch.settings("allow-cleartext-auth on\n");
+    settings.listen = vec!["0.0.0.0:0".parse().unwrap()];
+    assert!(matches!(
+        Host::bind(settings, scratch.users(), Arc::new(scratch.store())),
+        Err(StartError::Cleartext)
+    ));
+}
+
+#[test]
+fn the_settings_are_read_strictly_and_listen_on_loopback_by_default() {
+    let base = "tls-certificate c d\ntls-key k\nusers u\nstore s\nstate t\n";
+    let settings = Settings::parse(&format!("# comment\n\n{base}")).unwrap();
+    assert_eq!(settings.listen_tls, ["127.0.0.1:995".parse().unwrap()]);
+    assert_eq!(settings.listen, []);
+    assert!(!settings.allow_cleartext_auth && !settings.utf8);
+    assert_eq!(settings.idle_timeout, Duration::from_secs(600));
+    assert_eq!(settings.tls_certificate, Path::new("c d"));
+    for bad in [
+        "unknown 1",
+        "users other",
+        "listen nowhere",
+        "max-connections 0",
+        "idle-timeout forever",
+        "utf8 yes",
+        "max-messages 200001",
+        "store",
+    ] {
+        let error = Settings::parse(&format!("{base}{bad}\n")).unwrap_err();
+        assert_eq!(error.line, 6, "{bad}: {error}");
+        assert!(!error.to_string().contains("nowhere"));
+    }
+    let twice = "listen 127.0.0.1:110\nlisten 127.0.0.1:110\n";
+    assert_eq!(
+        Settings::parse(&format!("{base}{twice}")).unwrap_err().line,
+        7
+    );
+    for key in ["tls-certificate", "tls-key", "users", "store", "state"] {
+        let without = base
+            .lines()
+            .filter(|l| !l.starts_with(&format!("{key} ")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(Settings::parse(&without).is_err(), "{key}");
+    }
+}
+
+#[test]
+fn one_session_at_a_time_holds_the_maildrop_and_only_quit_removes() {
+    let scratch = Scratch::new();
+    let file = scratch.deliver(1, TWO);
+    let server = Running::start(&scratch, "");
+    let mut first = server.signed_in();
+    assert!(matches!(ask(&mut first, Command::Dele(1)), Event::Ok(..)));
+    let mut second = server.connect(Security::Implicit);
+    assert!(refused(sign_in(&mut second, ALICE, PASSWORD)).starts_with("[IN-USE]"));
+    // Gone without QUIT: the lock is given up and the message is still there.
+    drop(first);
+    let start = Instant::now();
+    loop {
+        match sign_in(&mut second, ALICE, PASSWORD) {
+            Event::Authenticated(_) => break,
+            other => assert!(refused(other).starts_with("[IN-USE]")),
+        }
+        assert!(start.elapsed() < Duration::from_secs(20));
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(count(&mut second), 1);
+    assert!(file.exists());
+}
+
+#[test]
+fn unique_ids_last_across_restarts_and_are_not_reused() {
+    let scratch = Scratch::new();
+    scratch.deliver(1, ONE);
+    scratch.deliver(2, TWO);
+    let before = {
+        let server = Running::start(&scratch, "");
+        let mut pop = server.signed_in();
+        uids(&mut pop)
+    };
+    assert_eq!(before.len(), 2);
+    assert_ne!(before[0], before[1]);
+    {
+        let server = Running::start(&scratch, "");
+        let mut pop = server.signed_in();
+        assert_eq!(uids(&mut pop), before);
+        assert!(matches!(ask(&mut pop, Command::Dele(2)), Event::Ok(..)));
+        pop.quit().unwrap();
+    }
+    // A new message, even under the name of the one removed, gets an identifier of its own.
+    scratch.deliver(2, TWO);
+    let server = Running::start(&scratch, "");
+    let mut pop = server.signed_in();
+    let after = uids(&mut pop);
+    assert_eq!(after[0], before[0]);
+    assert!(!before.contains(&after[1]), "{before:?} {after:?}");
+}
+
+#[test]
+fn what_cannot_be_sent_is_refused_and_can_be_deleted() {
+    let scratch = Scratch::new();
+    let bare = scratch.deliver(1, b"Subject: x\r\n\r\na\nb\r\n");
+    scratch.deliver(2, b"Subject: x\r\n\r\nno end");
+    scratch.deliver(3, TWO);
+    let server = Running::start(&scratch, "");
+    let mut pop = server.signed_in();
+    for number in [1, 2] {
+        assert!(
+            retr(&mut pop, number)
+                .unwrap_err()
+                .starts_with("[SYS/PERM]")
+        );
+    }
+    assert_eq!(retr(&mut pop, 3).unwrap(), TWO);
+    // Gone from the store behind the server's back.
+    fs::remove_file(scratch.mailbox().join("000000000003.000000000.7.0")).unwrap();
+    assert_eq!(retr(&mut pop, 3).unwrap_err(), "no such message");
+    assert!(matches!(ask(&mut pop, Command::Dele(1)), Event::Ok(..)));
+    pop.quit().unwrap();
+    assert!(!bare.exists());
+}
+
+#[test]
+fn eight_bit_mail_is_sent_as_it_is_unless_utf8_is_offered() {
+    let scratch = Scratch::new();
+    let text = "Subject: x\r\n\r\ncaf\u{e9}\r\n".as_bytes();
+    scratch.deliver(1, text);
+    {
+        let server = Running::start(&scratch, "");
+        let mut pop = server.signed_in();
+        assert_eq!(retr(&mut pop, 1).unwrap(), text);
+    }
+    let server = Running::start(&scratch, "utf8 on\n");
+    let mut pop = server.signed_in();
+    assert!(retr(&mut pop, 1).unwrap_err().starts_with("[UTF8]"));
+    pop.quit().unwrap();
+    let mut pop = server.connect(Security::Implicit);
+    assert!(matches!(ask(&mut pop, Command::Utf8), Event::Ok(..)));
+    assert!(matches!(
+        sign_in(&mut pop, ALICE, PASSWORD),
+        Event::Authenticated(_)
+    ));
+    assert_eq!(retr(&mut pop, 1).unwrap(), text);
+}
+
+#[test]
+fn auth_plain_signs_in_as_oneself_only() {
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, "allow-cleartext-auth on\n");
+    let mut pop = server.connect(Security::Implicit);
+    pop.authenticate(PlainClient::new("", ALICE, PASSWORD).unwrap())
+        .unwrap();
+    assert!(matches!(pop.next_event().unwrap(), Event::Authenticated(_)));
+    pop.quit().unwrap();
+
+    let plain = |text: &str| base64::encode(text.as_bytes());
+    let mut raw = Raw::connect(server.stls);
+    raw.line();
+    let other = plain(&format!("bob@example.org\0{ALICE}\0{PASSWORD}"));
+    assert!(
+        raw.say(&format!("AUTH PLAIN {other}"))
+            .starts_with("-ERR [AUTH]")
+    );
+    assert!(raw.say("AUTH PLAIN =").starts_with("-ERR [AUTH]"));
+    // Without an initial response an empty challenge asks for it.
+    assert_eq!(raw.say("AUTH PLAIN"), "+ \r\n");
+    let own = plain(&format!("Alice@Example.org\0{ALICE}\0{PASSWORD}"));
+    assert!(raw.say(&own).starts_with("+OK"));
+}
+
+/// An identity source that says how often it was asked.
+struct Counted(Arc<UsersFile>, AtomicUsize);
+
+impl Identity for Counted {
+    fn mechanisms(&self) -> Mechanisms {
+        self.0.mechanisms()
+    }
+
+    fn check_password(&self, username: &str, password: &[u8]) -> Verdict {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.check_password(username, password)
+    }
+}
+
+#[test]
+fn failed_sign_ins_are_bounded_on_a_connection_and_from_an_address() {
+    let scratch = Scratch::new();
+    let identity = Arc::new(Counted(scratch.users(), AtomicUsize::new(0)));
+    let settings =
+        scratch.settings("auth-failures 2\nauth-failures-per-window 3\nallow-cleartext-auth on\n");
+    let server = Running::with(settings, identity.clone(), Arc::new(scratch.store()));
+    let wrong = |raw: &mut Raw, name: &str| {
+        assert!(raw.say(&format!("USER {name}")).starts_with("+OK"));
+        raw.say("PASS wrong")
+    };
+    let mut raw = Raw::connect(server.stls);
+    raw.line();
+    assert!(wrong(&mut raw, ALICE).starts_with("-ERR [AUTH]"));
+    assert!(wrong(&mut raw, "nobody@example.org").starts_with("-ERR [AUTH]"));
+    // The connection is closed after the second.
+    assert_eq!(raw.rest(), "");
+
+    let mut raw = Raw::connect(server.stls);
+    raw.line();
+    assert!(wrong(&mut raw, ALICE).starts_with("-ERR [AUTH]"));
+    assert_eq!(identity.1.load(Ordering::SeqCst), 3);
+    // Now not even the right password is looked at.
+    assert!(raw.say(&format!("USER {ALICE}")).starts_with("+OK"));
+    assert!(
+        raw.say(&format!("PASS {PASSWORD}"))
+            .starts_with("-ERR [SYS/TEMP]")
+    );
+    assert_eq!(identity.1.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn connections_are_bounded() {
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, "max-per-peer 2\n");
+    let mut first = Raw::connect(server.stls);
+    let mut second = Raw::connect(server.stls);
+    assert!(first.line().starts_with("+OK"));
+    assert!(second.line().starts_with("+OK"));
+    let mut third = Raw::connect(server.stls);
+    assert!(third.rest().starts_with("-ERR [SYS/TEMP]"));
+    assert!(first.say("QUIT").starts_with("+OK"));
+    assert_eq!(first.rest(), "");
+    let start = Instant::now();
+    while !Raw::connect(server.stls).line().starts_with("+OK") {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn an_idle_session_is_closed_without_a_word_and_removes_nothing() {
+    let scratch = Scratch::new();
+    let file = scratch.deliver(1, TWO);
+    let server = Running::start(&scratch, "idle-timeout 1\nallow-cleartext-auth on\n");
+    let mut raw = Raw::connect(server.stls);
+    raw.sign_in();
+    assert!(raw.say("DELE 1").starts_with("+OK"));
+    let start = Instant::now();
+    assert_eq!(raw.rest(), "");
+    assert!(start.elapsed() >= Duration::from_millis(900));
+    assert!(file.exists());
+}
+
+#[test]
+fn a_client_that_does_not_sign_in_is_closed_however_busy() {
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, "login-timeout 1\n");
+    let mut raw = Raw::connect(server.stls);
+    raw.line();
+    let start = Instant::now();
+    // A command every 100 ms keeps the idle timer from running out.
+    loop {
+        thread::sleep(Duration::from_millis(100));
+        if raw.0.get_mut().write_all(b"CAPA\r\n").is_err() {
+            break;
+        }
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if raw.0.read_line(&mut line).unwrap_or(0) == 0 || line == ".\r\n" {
+                break;
+            }
+        }
+        if line.is_empty() {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "still open");
+    }
+    // The handshake of a TLS port is under the same bound.
+    let mut silent = Raw::connect(server.tls);
+    assert_eq!(silent.rest(), "");
+}
+
+#[test]
+fn an_over_long_line_ends_the_connection() {
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, "");
+    let mut raw = Raw::connect(server.stls);
+    raw.line();
+    raw.send(&[b'a'; 300]);
+    assert!(raw.line().starts_with("-ERR"));
+    assert_eq!(raw.rest(), "");
+}
+
+#[test]
+fn pipelined_answers_past_the_output_bound_all_arrive() {
+    let scratch = Scratch::new();
+    let big = [
+        &b"Subject: big\r\n\r\n"[..],
+        &b".0123456789\r\n".repeat(1000),
+    ]
+    .concat();
+    scratch.deliver(1, &big);
+    let server = Running::start(&scratch, "");
+    let mut pop = server.signed_in();
+    assert!(matches!(
+        ask(&mut pop, Command::Capa),
+        Event::Capabilities(_)
+    ));
+    for _ in 0..30 {
+        pop.send(Command::Retr(1)).unwrap();
+        pop.send(Command::Noop).unwrap();
+    }
+    for _ in 0..30 {
+        assert_eq!(message(&mut pop).unwrap(), big);
+        assert!(matches!(pop.next_event().unwrap(), Event::Ok(..)));
+    }
+}
+
+/// A store that says how much of its messages has been read.
+struct Metered(DirMailStore, Arc<AtomicUsize>);
+
+struct Meter(Box<dyn Read + Send>, Arc<AtomicUsize>);
+
+impl Read for Meter {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(buffer)?;
+        self.1.fetch_add(n, Ordering::SeqCst);
+        Ok(n)
+    }
+}
+
+impl MailStore for Metered {
+    fn folders(&self, a: &Account) -> Result<Vec<Folder>, StoreError> {
+        self.0.folders(a)
+    }
+    fn create_folder(&self, a: &Account, f: &Folder) -> Result<(), StoreError> {
+        self.0.create_folder(a, f)
+    }
+    fn remove_folder(&self, a: &Account, f: &Folder) -> Result<(), StoreError> {
+        self.0.remove_folder(a, f)
+    }
+    fn list(&self, a: &Account, f: &Folder) -> Result<Listing, StoreError> {
+        self.0.list(a, f)
+    }
+    fn open(&self, a: &Account, id: MessageId) -> Result<Box<dyn Read + Send>, StoreError> {
+        Ok(Box::new(Meter(self.0.open(a, id)?, Arc::clone(&self.1))))
+    }
+    fn update_flags(
+        &self,
+        a: &Account,
+        id: MessageId,
+        add: Flags,
+        remove: Flags,
+    ) -> Result<Flags, StoreError> {
+        self.0.update_flags(a, id, add, remove)
+    }
+    fn move_to(&self, a: &Account, id: MessageId, f: &Folder) -> Result<u32, StoreError> {
+        self.0.move_to(a, id, f)
+    }
+    fn remove(&self, a: &Account, id: MessageId) -> Result<(), StoreError> {
+        self.0.remove(a, id)
+    }
+    fn lock_maildrop(&self, a: &Account) -> Result<Box<dyn Maildrop>, StoreError> {
+        self.0.lock_maildrop(a)
+    }
+}
+
+/// A client that stops reading stops the message being read from the store.
+#[test]
+fn a_large_message_is_read_as_it_is_sent() {
+    let scratch = Scratch::new();
+    let line = [&[b'x'; 998][..], b"\r\n"].concat();
+    let large = line.repeat(48 * 1024);
+    scratch.deliver(1, &large);
+    let read = Arc::new(AtomicUsize::new(0));
+    let store = Arc::new(Metered(scratch.store(), Arc::clone(&read)));
+    let settings = scratch.settings("allow-cleartext-auth on\n");
+    let server = Running::with(settings, scratch.users(), store);
+    let mut raw = Raw::connect(server.stls);
+    raw.sign_in();
+    assert!(raw.say("RETR 1").starts_with("+OK"));
+    // Time for a server that did not wait for its client to have read it all.
+    thread::sleep(Duration::from_secs(3));
+    // Once through to see that it can be sent, then what the socket has room for.
+    let so_far = read.load(Ordering::SeqCst);
+    assert!(so_far >= large.len(), "{so_far}");
+    assert!(so_far < large.len() + large.len() / 2, "{so_far}");
+    let mut rest = vec![0; large.len() + 3];
+    raw.0.read_exact(&mut rest).unwrap();
+    assert_eq!(&rest[..large.len()], &large[..]);
+    assert_eq!(&rest[large.len()..], b".\r\n");
+}

@@ -1,7 +1,8 @@
 # pop3kit
 
 A sans-I/O POP3 client and server protocol library in Rust, `pop3kit`: no sockets, no `unsafe`, no third-party
-dependency, `no_std` with `alloc`. A second crate, `pop3kit-client`, adds a blocking client over TLS.
+dependency, `no_std` with `alloc`. Two more crates do I/O: `pop3kit-client`, a blocking client over TLS, and
+`pop3kit-server`, a small server for the mail `smtpkit-server` delivered.
 
 ```rust
 use pop3kit::{Client, ClientConfig, Command, Event};
@@ -18,7 +19,9 @@ assert_eq!(to_send, b"CAPA\r\n");
   time. `STLS` hands the handshake to the caller and treats early clear text as an attack. When `CAPA` announces
   `PIPELINING`, several commands may be outstanding (`Limits::outstanding`) and are answered in order; the login
   commands, `UTF8` and `STLS` still go alone.
-- `Server`: a small engine meant as the peer in tests. A message is held in memory, or streamed: `RETR` and `TOP` of a
+- `Server`: a small engine, the peer in tests and the protocol of `pop3kit-server`. The maildrop can be given at
+  sign-in (`accept_with`), and with `confirm_update` the answer to `QUIT` waits until the caller has removed the
+  messages. A message is held in memory, or streamed: `RETR` and `TOP` of a
   `Message::streamed` ask the caller for the lines, and pipelined commands wait. A source that gives a bad line or does
   not add up to the message's size ends the session without the final line. With `ServerConfig::languages` it answers
   `LANG` and writes its own texts in the chosen `Language`, using the translations given. Once `OUTPUT_LIMIT` octets
@@ -65,8 +68,65 @@ pop.quit()?;
 - It has been tried against its own loopback peers only, not against a real POP3 server. `tlskit` has had no external
   audit.
 
+## `pop3kit-server`
+
+A POP3 server over Implicit TLS and `STLS` for the delivery store of `smtpkit-server`, signing users in from the same
+users file. One thread a connection.
+
+    cargo build --release -p pop3kit-server
+    pop3kit-server pop3.conf [--stop-on-stdin-eof]
+
+One setting a line; empty lines and lines starting with `#` are ignored. `crates/pop3kit-server/src/config.rs` holds
+the reader, `Settings::parse` the table of keys.
+
+```text
+# Loopback only. Write another address to be reached from elsewhere.
+listen-tls 127.0.0.1:995
+# STLS; a password is refused until TLS is up.
+listen 127.0.0.1:110
+
+# An ECDSA P-256 key is the better choice: tlskit's RSA signing has no blinding.
+tls-certificate /etc/pop3kit/cert.pem
+tls-key /etc/pop3kit/key.pem
+
+# The files smtpkit-server is configured with.
+users /etc/smtpkit/users
+store /var/spool/smtpkit
+# This server's own, outside the store.
+state /var/lib/pop3kit
+
+# The defaults.
+max-connections 100
+max-per-peer 10
+idle-timeout 600
+login-timeout 60
+auth-failures 3
+auth-failures-per-window 10
+window 3600
+max-messages 20000
+utf8 off
+allow-cleartext-auth off
+```
+
+A relative path is taken from the directory the server is started in.
+
+- A user signs in as the full address, with `USER` and `PASS` or `AUTH PLAIN`. The users file and the certificate are
+  read once, at start.
+- One session at a time holds a maildrop. Messages marked deleted are removed at `QUIT` and at no other end.
+- A message is sent octet for octet. One that has a bare CR or LF, does not end in CRLF or has a line over 1 MiB, which
+  `smtpkit-server` stores only with `binarymime on`, is refused with `-ERR [SYS/PERM]`; it can still be deleted.
+- Content that is not ASCII is sent as delivered unless `utf8 on` (ROADMAP D5).
+- A session lists the oldest `max-messages` of a maildrop; the newer ones appear as those are deleted.
+- One process owns a state directory. On Unix a server that was killed leaves the file `lock` in it, to be removed by
+  hand before the next start.
+- The server account needs read access to the store and write access to each `new`, to delete.
+- Each `RETR` reads the message twice: once to see that it can be sent. Deleting many messages rewrites the state
+  file for each.
+- **It has had no security review**, has been tried only on loopback (by its tests, `pop3kit-client` and Python's
+  `poplib`), and `tlskit` documents its server roles as test peers and has had no external audit.
+
 The crates are not published. They depend by path on sibling checkouts beside this one: `mxkit` and `cryptokit`, and
-for the client `tlskit`, `certpath`, `x509kit`, `berkit` and `pemkit`.
+for the client `tlskit`, `certpath`, `x509kit`, `berkit` and `pemkit`; the server takes `mxkit-host` and `tlskit`.
 `PLAN.md` holds the design, `ROADMAP.md` what is built and what is not, `docs/rfc-map.md` the specifications.
 
 Licensed under Apache-2.0.

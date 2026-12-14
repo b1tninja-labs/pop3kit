@@ -1,0 +1,29 @@
+[package]
+name = "pop3kit-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "A small POP3 server over Implicit TLS or STLS for the mail smtpkit-server delivers."
+readme = "../../README.md"
+publish = false
+
+# First-party sibling path dependencies only.
+[dependencies]
+pop3kit = { path = "../pop3kit", version = "0.1.0" }
+# Who may sign in and where mail lives: the users file and the delivery store of smtpkit-server.
+mxkit-host = { path = "../../../mxkit/crates/mxkit-host", version = "0.1.0" }
+# Base64 of the AUTH exchange.
+mxkit-core = { path = "../../../mxkit/crates/mxkit-core", version = "0.1.0" }
+# The TLS server engine, with operating-system entropy.
+tlskit = { path = "../../../tlskit", version = "0.2.0" }
+tlskit-io = { path = "../../../tlskit/tlskit-io", version = "0.2.0" }
+# PEM and private keys.
+tlskit-pki = { path = "../../../tlskit/tlskit-pki", version = "0.2.0" }
+
+[dev-dependencies]
+# The client the server is tried against, and its test certificates.
+pop3kit-client = { path = "../pop3kit-client", version = "0.1.0" }
+
+[lints]
+workspace = true

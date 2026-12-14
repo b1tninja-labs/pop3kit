@@ -11,10 +11,11 @@ authority on sequencing; `../ROADMAP.md` governs the work itself.
 - `cryptokit` (path), only with the `apop` feature, for MD5.
 - `pop3kit-client` only: `tlskit`, `tlskit-io`, `tlskit-pki`, `certpath` and `certpath-tlskit` (path), which bring
   `x509kit`, `pemkit`, `berkit` and, from crates.io, the first-party `cryptokit`.
+- `pop3kit-server` only: `mxkit-host` (path), `tlskit`, `tlskit-io` and `tlskit-pki`; `pop3kit-client` in its tests.
 
 ## Consumed by
 
-Nothing yet.
+Nothing yet. `pop3kit-server` serves the delivery store and users file of `smtpkit-server` without depending on it.
 
 ## Before a first push
 
