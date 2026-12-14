@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -99,7 +99,9 @@ impl fmt::Debug for Connection {
 }
 
 impl Connection {
-    /// Connect to `host`, which is both looked up and required of the certificate, and read the greeting.
+    /// Connect to `host`, which is both looked up and required of the certificate, and read the greeting. The
+    /// addresses of the host are tried in turn, each with a share of [`Options::handshake_timeout`], until one accepts
+    /// the TCP connection; a failure after that is not retried with another.
     ///
     /// `host` must be the name the user or the configuration gave: never one learned from the network, such as a
     /// `CNAME` or a name the server sent (RFC 7817 section 3).
@@ -114,14 +116,9 @@ impl Connection {
         options: &Options,
     ) -> Result<Self, Error> {
         let deadline = after(options.handshake_timeout);
-        let mut last = Error::Io(ErrorKind::NotFound.into());
-        for address in (host, port).to_socket_addrs().map_err(Error::Io)? {
-            match TcpStream::connect_timeout(&address, left(deadline)?) {
-                Ok(stream) => return Self::establish(stream, host, security, options, deadline),
-                Err(e) => last = e.into(),
-            }
-        }
-        Err(last)
+        let addresses = (host, port).to_socket_addrs().map_err(Error::Io)?.collect();
+        let stream = first_reachable(addresses, deadline, TcpStream::connect_timeout)?;
+        Self::establish(stream, host, security, options, deadline)
     }
 
     /// Start the session on a stream already connected, for a proxy, or when the name to require is not the one that
@@ -465,6 +462,28 @@ fn left(deadline: Instant) -> Result<Duration, Error> {
     }
 }
 
+/// The connection to the first of `addresses` that `connect` reaches by `deadline`, or why the last one was not. Each
+/// attempt has an equal share of the time left among the addresses not yet tried, so that one that does not answer
+/// leaves time for those behind it.
+fn first_reachable<T>(
+    addresses: Vec<SocketAddr>,
+    deadline: Instant,
+    mut connect: impl FnMut(&SocketAddr, Duration) -> std::io::Result<T>,
+) -> Result<T, Error> {
+    let mut last = Error::Io(ErrorKind::NotFound.into());
+    let mut untried = u32::try_from(addresses.len()).unwrap_or(u32::MAX);
+    for address in addresses {
+        // A wait of zero is refused by the socket, and `left` is never zero.
+        let share = (left(deadline)? / untried.max(1)).max(Duration::from_millis(1));
+        untried = untried.saturating_sub(1);
+        match connect(&address, share) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = e.into(),
+        }
+    }
+    Err(last)
+}
+
 /// The clear-text part of `STLS`: the greeting, the command and its `+OK`. Returns the greeting.
 ///
 /// Everything read is given to the session, which refuses the whole if anything came with the `+OK`. What arrives
@@ -526,6 +545,53 @@ fn drive_error(error: DriveError, refused: Option<CertificateError>) -> Error {
         // The verifier never defers.
         DriveError::AuthenticationNeeded => {
             Error::Tls(tlskit::Error::Invalid("authentication was deferred"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use super::*;
+
+    #[test]
+    fn an_address_that_does_not_answer_leaves_time_for_the_next() {
+        // No socket: the connector answers for the addresses, taking all it is given for one that is silent.
+        let addresses: Vec<SocketAddr> = (1..=3)
+            .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
+            .collect();
+        let silent = |wait: Duration| {
+            thread::sleep(wait);
+            Err(ErrorKind::TimedOut.into())
+        };
+        let timeout = Duration::from_millis(900);
+
+        let mut waits = Vec::new();
+        let reached = first_reachable(addresses.clone(), after(timeout), |address, wait| {
+            waits.push(wait);
+            if address.port() < 3 {
+                silent(wait)
+            } else {
+                Ok(address.port())
+            }
+        });
+        assert!(matches!(reached, Ok(3)), "{reached:?} after {waits:?}");
+        // Time is left for the handshake with the one that answered.
+        assert!(waits[2] > timeout / 6, "{waits:?}");
+
+        // One address has all of it, and none takes more than there is.
+        for count in [1, 3] {
+            let mut all = Duration::ZERO;
+            let started = Instant::now();
+            let none = first_reachable(addresses[..count].to_vec(), after(timeout), |_, wait| {
+                all += wait;
+                silent(wait)
+            });
+            assert!(matches!(none, Err(Error::Timeout)), "{none:?}");
+            assert!(all <= timeout + Duration::from_millis(50), "{all:?}");
+            assert!(all > timeout / 2, "{all:?}");
+            assert!(started.elapsed() < timeout * 4);
         }
     }
 }

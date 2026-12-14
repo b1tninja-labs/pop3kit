@@ -81,6 +81,8 @@ path is in place; the first milestone was built alongside it.
 
 | [ok] | `pop3.client.idle`: what the server sends while it owes no answer ends the connection and answers no later command | AGENTS.md invariant 4; RFC 1939 §3 | `crates/pop3kit-client/tests/driver.rs::what_a_server_says_while_idle_answers_nothing` |
 
+| [ok] | `pop3.client.addresses`: an address that does not answer leaves time to try the host's others | AGENTS.md invariant 4 | `crates/pop3kit-client/src/connection.rs::an_address_that_does_not_answer_leaves_time_for_the_next` |
+
 ## M4: interoperation
 
 | Status | Obligation | Anchor | Test |
