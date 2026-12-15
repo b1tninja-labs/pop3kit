@@ -546,35 +546,40 @@ impl Identity for Counted {
     }
 }
 
+/// Failures close a connection, and slow an account at an address; they refuse no password, and the failures of one
+/// account are no hindrance to another at the same address.
 #[test]
-fn failed_sign_ins_are_bounded_on_a_connection_and_from_an_address() {
+fn failed_sign_ins_slow_an_account_and_close_a_connection_but_refuse_nobody() {
     let scratch = Scratch::new();
     let identity = Arc::new(Counted(scratch.users(), AtomicUsize::new(0)));
     let settings =
-        scratch.settings("auth-failures 2\nauth-failures-per-window 3\nallow-cleartext-auth on\n");
+        scratch.settings("auth-failures 2\nauth-failures-per-window 1\nallow-cleartext-auth on\n");
     let server = Running::with(settings, identity.clone(), Arc::new(scratch.store()));
-    let wrong = |raw: &mut Raw, name: &str| {
+    let user = |raw: &mut Raw, name: &str, password: &str| {
         assert!(raw.say(&format!("USER {name}")).starts_with("+OK"));
-        raw.say("PASS wrong")
+        raw.say(&format!("PASS {password}"))
     };
     let mut raw = Raw::connect(server.stls);
     raw.line();
-    assert!(wrong(&mut raw, ALICE).starts_with("-ERR [AUTH]"));
-    assert!(wrong(&mut raw, "nobody@example.org").starts_with("-ERR [AUTH]"));
+    assert!(user(&mut raw, ALICE, "wrong").starts_with("-ERR [AUTH]"));
+    assert!(user(&mut raw, "nobody@example.org", "wrong").starts_with("-ERR [AUTH]"));
     // The connection is closed after the second.
     assert_eq!(raw.rest(), "");
 
+    // Alice has failed once, which is her limit. Bob, at the same address, signs in with his password.
+    let mut bob = Raw::connect(server.stls);
+    bob.line();
+    assert!(user(&mut bob, "bob@example.org", PASSWORD).starts_with("+OK"));
+    assert!(bob.say("QUIT").starts_with("+OK"));
+
     let mut raw = Raw::connect(server.stls);
     raw.line();
-    assert!(wrong(&mut raw, ALICE).starts_with("-ERR [AUTH]"));
-    assert_eq!(identity.1.load(Ordering::SeqCst), 3);
-    // Now not even the right password is looked at.
-    assert!(raw.say(&format!("USER {ALICE}")).starts_with("+OK"));
-    assert!(
-        raw.say(&format!("PASS {PASSWORD}"))
-            .starts_with("-ERR [SYS/TEMP]")
-    );
-    assert_eq!(identity.1.load(Ordering::SeqCst), 3);
+    assert!(user(&mut raw, ALICE, "wrong").starts_with("-ERR [AUTH]"));
+    // Now alice is made to wait, and the right password is looked at all the same.
+    let start = Instant::now();
+    assert!(user(&mut raw, ALICE, PASSWORD).starts_with("+OK"));
+    assert!(start.elapsed() >= Duration::from_millis(900));
+    assert_eq!(identity.1.load(Ordering::SeqCst), 5);
 }
 
 #[test]

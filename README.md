@@ -110,6 +110,11 @@ allow-cleartext-auth off
 
 A relative path is taken from the directory the server is started in.
 
+- Failed sign-ins slow, and refuse nothing: after `auth-failures-per-window` failures of one account from one address,
+  that account's attempts from there wait 1 s, 2 s, 4 s ... up to 30 s each, and ten times as many across accounts
+  slow every attempt from the address (an IPv6 /64 counts as one). A correct password waits like a wrong one, so
+  nobody behind a shared address is locked out by another's guesses, and the delay is bounded by the window, 50000
+  remembered (address, account) pairs and the 30 s cap. A connection is closed after `auth-failures` failures.
 - A user signs in as the full address, with `USER` and `PASS` or `AUTH PLAIN`. The users file and the certificate are
   read once, at start.
 - One session at a time holds a maildrop. Messages marked deleted are removed at `QUIT` and at no other end.

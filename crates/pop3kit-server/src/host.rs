@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use mxkit_host::{Identity, MailStore};
 
 use crate::config::{Settings, is_loopback};
-use crate::guard::{Bounds, CAPACITY, Guard};
+use crate::guard::{ACCOUNTS, Bounds, CAPACITY, Guard, MAX_DELAY};
 use crate::session;
 use crate::tls::{Certificate, TlsError};
 
@@ -118,6 +118,9 @@ impl Host {
             window: settings.window,
             // Never fewer than can be connected at once.
             capacity: CAPACITY.max(settings.max_connections),
+            accounts: ACCOUNTS,
+            // A wait must leave the login time to sign in in.
+            max_delay: MAX_DELAY.min(settings.login_timeout / 2),
         });
         let shared = Arc::new(Shared {
             settings,

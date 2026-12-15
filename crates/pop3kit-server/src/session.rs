@@ -314,9 +314,29 @@ impl Connection<'_> {
         }
     }
 
+    /// Wait out `wait` (see the guard), watching the clock and the stop flag. `false` when the connection is to be
+    /// given up instead.
+    fn pause(&mut self, wait: Duration) -> bool {
+        let until = Instant::now() + wait;
+        loop {
+            // A wait the server imposed is not the client's idleness.
+            self.answered = Instant::now();
+            if self.shared.stop.load(Ordering::SeqCst) || self.expired() {
+                return false;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            std::thread::sleep(left.min(TICK));
+        }
+    }
+
     fn sign_in(&mut self, name: &str, password: &[u8], authzid: Option<&str>) -> Next {
-        if !self.permit.attempt(Instant::now()) {
-            return self.refuse("[SYS/TEMP] too many failed sign-ins, try again later");
+        // Nobody is refused for the failures of others; an address that fails often is made to wait.
+        let attempt = self.permit.attempt(name, Instant::now());
+        if !self.pause(attempt.wait) {
+            return Next::Close;
         }
         let account = match self.shared.identity.check_password(name, password) {
             // Acting as anyone but oneself is refused.
@@ -336,11 +356,11 @@ impl Connection<'_> {
                 };
             }
             Verdict::Unavailable => {
-                self.permit.succeeded();
+                self.permit.succeeded(&attempt);
                 return self.refuse("[SYS/TEMP] cannot check now, try again later");
             }
         };
-        self.permit.succeeded();
+        self.permit.succeeded(&attempt);
         self.open_maildrop(account)
     }
 
