@@ -112,7 +112,7 @@ path is in place; the first milestone was built alongside it.
 | [ok] | `pop3.host.line-bound`: a stored line over 1 MiB is not sent, and no more than that is held | AGENTS.md invariant 4 | `crates/pop3kit-server/src/message.rs::a_line_is_bounded` |
 | [ok] | `pop3.host.eight-bit`: 8-bit content is sent as delivered, and refused outside UTF-8 mode when UTF8 is offered | RFC 6856 §2.1, §5 | `crates/pop3kit-server/tests/server.rs::eight_bit_mail_is_sent_as_it_is_unless_utf8_is_offered` |
 | [ok] | `pop3.host.auth`: AUTH PLAIN signs a user in as no one else | RFC 4616 §2; RFC 5034 §4 | `crates/pop3kit-server/tests/server.rs::auth_plain_signs_in_as_oneself_only` |
-| [ok] | `pop3.host.failures`: failed sign-ins are bounded on a connection and from an address | AGENTS.md invariant 4; RFC 3206 §5 | `crates/pop3kit-server/tests/server.rs::failed_sign_ins_are_bounded_on_a_connection_and_from_an_address` |
+| [ok] | `pop3.host.failures`: a connection is closed after its failed sign-ins, an account at an address is slowed, and no password is refused for the failures of others | AGENTS.md invariant 4; RFC 3206 §5 | `crates/pop3kit-server/tests/server.rs::failed_sign_ins_slow_an_account_and_close_a_connection_but_refuse_nobody` |
 | [ok] | `pop3.host.connections`: connections are bounded in all and from one address | AGENTS.md invariant 4 | `crates/pop3kit-server/tests/server.rs::connections_are_bounded` |
 | [ok] | `pop3.host.failure-window`: failures are forgotten after their window and successes are not counted | AGENTS.md invariant 4 | `crates/pop3kit-server/src/guard.rs::failures_last_a_window_and_successes_do_not_count` |
 | [ok] | `pop3.host.peers`: the addresses remembered are bounded | AGENTS.md invariant 4 | `crates/pop3kit-server/src/guard.rs::the_peers_remembered_are_bounded` |
@@ -121,6 +121,16 @@ path is in place; the first milestone was built alongside it.
 | [ok] | `pop3.host.long-line`: an over-long command line ends the connection | RFC 2449 §4 | `crates/pop3kit-server/tests/server.rs::an_over_long_line_ends_the_connection` |
 | [ok] | `pop3.host.pipelining`: pipelined answers past the output bound all arrive in order | RFC 2449 §6.6 | `crates/pop3kit-server/tests/server.rs::pipelined_answers_past_the_output_bound_all_arrive` |
 | [ok] | `pop3.host.stream`: a message is read from the store as the client takes it | AGENTS.md invariant 4 | `crates/pop3kit-server/tests/server.rs::a_large_message_is_read_as_it_is_sent` |
+| [ok] | `pop3.host.failure-isolation`: the failures of one account at an address do not slow another account or address | AGENTS.md invariant 4 | `crates/pop3kit-server/src/guard.rs::the_failures_of_one_account_do_not_slow_another_at_the_same_address` |
+| [ok] | `pop3.host.failure-bound`: no attempt is refused and no wait passes its bound | AGENTS.md invariant 4 | `crates/pop3kit-server/src/guard.rs::nothing_is_refused_however_many_fail_and_a_wait_is_bounded` |
+| [ok] | `pop3.host.failure-address`: an address that fails across many accounts is slowed as a whole | AGENTS.md invariant 4 | `crates/pop3kit-server/src/guard.rs::an_address_that_fails_across_many_accounts_is_slowed_as_a_whole` |
+| [ok] | `pop3.host.accounts`: the (address, account) pairs remembered are bounded | AGENTS.md invariant 4 | `crates/pop3kit-server/src/guard.rs::the_accounts_remembered_are_bounded` |
+| [ok] | `pop3.host.stalled-login`: a client that reads nothing does not hold its slot past the login timeout | AGENTS.md invariant 4 | `crates/pop3kit-server/tests/server.rs::a_client_that_reads_nothing_does_not_hold_its_slot_past_the_login_timeout` |
+| [ok] | `pop3.host.stalled-idle`: a signed-in client that reads nothing does not hold the maildrop past the idle timeout | AGENTS.md invariant 4 | `crates/pop3kit-server/tests/server.rs::a_signed_in_client_that_reads_nothing_does_not_hold_the_maildrop_past_the_idle_timeout` |
+| [ok] | `pop3.host.stls-same-write`: a command in the same write as STLS ends the session unanswered | RFC 2595 §4; AGENTS.md invariant 6 | `crates/pop3kit-server/tests/server.rs::a_command_in_the_same_write_as_stls_ends_the_session` |
+| [ok] | `pop3.host.log`: a closed standard error is no panic, and what a client can provoke is rate-limited | AGENTS.md invariant 4 | `crates/pop3kit-server/src/log.rs::a_closed_standard_error_is_not_a_panic` |
+| [ok] | `pop3.host.log-limit`: a burst of log lines passes and the rest is counted | AGENTS.md invariant 4 | `crates/pop3kit-server/src/log.rs::a_burst_passes_and_the_rest_is_counted_until_the_interval_is_over` |
+| [ok] | `pop3.server.request-debug`: the Debug of a request never shows the mailbox name | AGENTS.md invariant 7 | `crates/pop3kit/tests/server.rs::a_request_never_shows_the_name_in_debug_output` |
 
 ## Open owner decisions
 
