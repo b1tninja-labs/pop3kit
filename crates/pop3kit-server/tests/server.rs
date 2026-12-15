@@ -730,6 +730,88 @@ impl MailStore for Metered {
     }
 }
 
+/// A store whose maildrop counts how it is asked to remove: (calls of `remove`, calls of `remove_many`, ids in them).
+struct Batched(DirMailStore, Arc<[AtomicUsize; 3]>);
+
+struct BatchedDrop(Box<dyn Maildrop>, Arc<[AtomicUsize; 3]>);
+
+impl Maildrop for BatchedDrop {
+    fn remove(&mut self, id: MessageId) -> Result<(), StoreError> {
+        self.1[0].fetch_add(1, Ordering::SeqCst);
+        self.0.remove(id)
+    }
+    fn remove_many(&mut self, ids: &[MessageId]) -> Result<(), StoreError> {
+        self.1[1].fetch_add(1, Ordering::SeqCst);
+        self.1[2].fetch_add(ids.len(), Ordering::SeqCst);
+        self.0.remove_many(ids)
+    }
+}
+
+impl MailStore for Batched {
+    fn folders(&self, a: &Account) -> Result<Vec<Folder>, StoreError> {
+        self.0.folders(a)
+    }
+    fn create_folder(&self, a: &Account, f: &Folder) -> Result<(), StoreError> {
+        self.0.create_folder(a, f)
+    }
+    fn remove_folder(&self, a: &Account, f: &Folder) -> Result<(), StoreError> {
+        self.0.remove_folder(a, f)
+    }
+    fn list(&self, a: &Account, f: &Folder) -> Result<Listing, StoreError> {
+        self.0.list(a, f)
+    }
+    fn open(&self, a: &Account, id: MessageId) -> Result<Box<dyn Read + Send>, StoreError> {
+        self.0.open(a, id)
+    }
+    fn update_flags(
+        &self,
+        a: &Account,
+        id: MessageId,
+        add: Flags,
+        remove: Flags,
+    ) -> Result<Flags, StoreError> {
+        self.0.update_flags(a, id, add, remove)
+    }
+    fn move_to(&self, a: &Account, id: MessageId, f: &Folder) -> Result<u32, StoreError> {
+        self.0.move_to(a, id, f)
+    }
+    fn remove(&self, a: &Account, id: MessageId) -> Result<(), StoreError> {
+        self.0.remove(a, id)
+    }
+    fn lock_maildrop(&self, a: &Account) -> Result<Box<dyn Maildrop>, StoreError> {
+        Ok(Box::new(BatchedDrop(
+            self.0.lock_maildrop(a)?,
+            Arc::clone(&self.1),
+        )))
+    }
+}
+
+/// QUIT hands every deleted message to the store in one call, so that the store pays for its records once.
+#[test]
+fn quit_removes_all_the_deleted_messages_in_one_call() {
+    let scratch = Scratch::new();
+    let files: Vec<PathBuf> = (1..=12)
+        .map(|n| scratch.deliver(n, format!("Subject: {n}\r\n\r\nbody\r\n").as_bytes()))
+        .collect();
+    let counts = Arc::new([const { AtomicUsize::new(0) }; 3]);
+    let store = Arc::new(Batched(scratch.store(), Arc::clone(&counts)));
+    let settings = scratch.settings("allow-cleartext-auth on\n");
+    let server = Running::with(settings, scratch.users(), store);
+    let mut pop = server.signed_in();
+    for number in 1..=10 {
+        assert!(matches!(
+            ask(&mut pop, Command::Dele(number)),
+            Event::Ok(..)
+        ));
+    }
+    pop.quit().unwrap();
+    assert!(files[..10].iter().all(|file| !file.exists()));
+    assert!(files[10..].iter().all(|file| file.exists()));
+    assert_eq!(counts[0].load(Ordering::SeqCst), 0, "remove was called");
+    assert_eq!(counts[1].load(Ordering::SeqCst), 1);
+    assert_eq!(counts[2].load(Ordering::SeqCst), 10);
+}
+
 /// A client that stops reading stops the message being read from the store.
 #[test]
 fn a_large_message_is_read_as_it_is_sent() {

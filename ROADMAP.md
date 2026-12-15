@@ -131,6 +131,7 @@ path is in place; the first milestone was built alongside it.
 | [ok] | `pop3.host.log`: a closed standard error is no panic, and what a client can provoke is rate-limited | AGENTS.md invariant 4 | `crates/pop3kit-server/src/log.rs::a_closed_standard_error_is_not_a_panic` |
 | [ok] | `pop3.host.log-limit`: a burst of log lines passes and the rest is counted | AGENTS.md invariant 4 | `crates/pop3kit-server/src/log.rs::a_burst_passes_and_the_rest_is_counted_until_the_interval_is_over` |
 | [ok] | `pop3.server.request-debug`: the Debug of a request never shows the mailbox name | AGENTS.md invariant 7 | `crates/pop3kit/tests/server.rs::a_request_never_shows_the_name_in_debug_output` |
+| [ok] | `pop3.host.quit-batch`: QUIT hands all the deleted messages to the store in one call | RFC 1939 §6 | `crates/pop3kit-server/tests/server.rs::quit_removes_all_the_deleted_messages_in_one_call` |
 
 ## Open owner decisions
 

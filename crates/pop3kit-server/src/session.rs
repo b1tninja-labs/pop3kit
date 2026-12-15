@@ -468,21 +468,26 @@ impl Connection<'_> {
             return;
         };
         let mut all = true;
+        let mut ids = Vec::with_capacity(removed.len());
         for &number in removed {
-            let Some(&id) = (number as usize)
+            match (number as usize)
                 .checked_sub(1)
                 .and_then(|i| held.ids.get(i))
-            else {
+            {
+                Some(&id) => ids.push(id),
+                None => all = false,
+            }
+        }
+        // One call, so the store saves its state once however many messages were marked. It tries every id and
+        // reports the first failure; a message that is gone already is removed.
+        match held.lock.remove_many(&ids) {
+            Ok(()) | Err(StoreError::NoSuchMessage) => {}
+            Err(e) => {
+                log::limited(format_args!(
+                    "cannot remove a message of {}: {e}",
+                    held.account
+                ));
                 all = false;
-                continue;
-            };
-            match held.lock.remove(id) {
-                // Gone already is removed.
-                Ok(()) | Err(StoreError::NoSuchMessage) => {}
-                Err(e) => {
-                    eprintln!("cannot remove a message of {}: {e}", held.account);
-                    all = false;
-                }
             }
         }
         drop(held);
