@@ -132,7 +132,7 @@ impl Settings {
     /// | `users` | the users file of `smtpkit-server`, the rest of the line | required |
     /// | `store` | the delivery store, the rest of the line | required |
     /// | `state` | this server's state directory, outside the store | required |
-    /// | `allow-cleartext-auth` | `on` or `off`; `on` needs every `listen` address to be loopback | `off` |
+    /// | `allow-cleartext-auth` | `on` or `off`; `on` needs every `listen` address to be loopback, and takes the address of the socket peer for the client's: behind a local proxy, `ssh -R` or a port forward every client looks like loopback and may send passwords in clear text | `off` |
     /// | `utf8` | `on` or `off` | `off` |
     /// | `max-connections` | 1 to 10000 | 100 |
     /// | `max-per-peer` | 1 to 10000 | 10 |

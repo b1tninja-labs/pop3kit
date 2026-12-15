@@ -115,6 +115,10 @@ A relative path is taken from the directory the server is started in.
   slow every attempt from the address (an IPv6 /64 counts as one). A correct password waits like a wrong one, so
   nobody behind a shared address is locked out by another's guesses, and the delay is bounded by the window, 50000
   remembered (address, account) pairs and the 30 s cap. A connection is closed after `auth-failures` failures.
+- `allow-cleartext-auth on` takes the address of the socket peer for the client's. Behind a reverse proxy, a Docker
+  port forward, `ssh -R` or a sidecar on the same host every client looks like loopback, so passwords would be
+  accepted in clear text from anywhere that proxy serves; leave it `off` there. A client that stops reading is
+  dropped at the login or idle timeout, whichever applies.
 - A user signs in as the full address, with `USER` and `PASS` or `AUTH PLAIN`. The users file and the certificate are
   read once, at start.
 - One session at a time holds a maildrop. Messages marked deleted are removed at `QUIT` and at no other end.
