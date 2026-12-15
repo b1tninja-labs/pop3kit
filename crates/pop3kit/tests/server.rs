@@ -1193,3 +1193,35 @@ fn eight_bit_content_is_sent_only_where_utf8_is_not_offered() {
         }
     }
 }
+
+/// A password is often typed where the name belongs, so no `Debug` output of a request shows the name.
+#[test]
+fn a_request_never_shows_the_name_in_debug_output() {
+    let mut server = server(cleartext());
+    let typed = "hunter2-typed-as-a-name";
+    let request = send(&mut server, &format!("USER {typed}\r\nPASS other\r\n"))
+        .unwrap()
+        .unwrap();
+    for shown in [format!("{request:?}"), format!("{request:#?}")] {
+        assert!(!shown.contains(typed), "{shown}");
+        assert!(!shown.contains("other"), "{shown}");
+        assert!(shown.contains("Password"), "{shown}");
+    }
+    let mut server = Server::new(
+        ServerConfig {
+            apop_timestamp: Some("<1@h>".into()),
+            ..ServerConfig::default()
+        },
+        Vec::new(),
+    );
+    let _ = server.take_output();
+    let request = send(
+        &mut server,
+        &format!("APOP {typed} 00000000000000000000000000000000\r\n"),
+    )
+    .unwrap()
+    .unwrap();
+    let shown = format!("{request:?}");
+    assert!(!shown.contains(typed), "{shown}");
+    assert!(shown.contains("Apop"), "{shown}");
+}

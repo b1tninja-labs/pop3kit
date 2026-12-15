@@ -172,7 +172,10 @@ pub struct ServerConfig {
 }
 
 /// Something only the caller can decide or do.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` never shows a mailbox name: clients type their password into that field as often as not, so the name is
+/// as secret as the password. The other values are shown.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Request {
     /// `USER` and `PASS`: answer with [`Server::accept`] or [`Server::reject`].
     Password {
@@ -220,6 +223,37 @@ pub enum Request {
         /// The numbers of the messages removed; empty unless the session was in the transaction state.
         removed: Vec<u32>,
     },
+}
+
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Password { password, .. } => f
+                .debug_struct("Password")
+                .field("name", &format_args!(".."))
+                .field("password", password)
+                .finish(),
+            Self::Apop { digest, .. } => f
+                .debug_struct("Apop")
+                .field("name", &format_args!(".."))
+                .field("digest", digest)
+                .finish(),
+            Self::Auth { mechanism, initial } => f
+                .debug_struct("Auth")
+                .field("mechanism", mechanism)
+                .field("initial", initial)
+                .finish(),
+            Self::AuthResponse(response) => f.debug_tuple("AuthResponse").field(response).finish(),
+            Self::Message { number, top } => f
+                .debug_struct("Message")
+                .field("number", number)
+                .field("top", top)
+                .finish(),
+            Self::StartTls => f.write_str("StartTls"),
+            Self::Update { removed } => f.debug_struct("Update").field("removed", removed).finish(),
+            Self::Quit { removed } => f.debug_struct("Quit").field("removed", removed).finish(),
+        }
+    }
 }
 
 /// The caller's source gave something that cannot be sent as the message it announced. The answer is left without
