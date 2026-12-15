@@ -11,6 +11,7 @@
 mod config;
 mod guard;
 mod host;
+mod log;
 mod message;
 mod session;
 pub mod tls;

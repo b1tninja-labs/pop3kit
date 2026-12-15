@@ -15,6 +15,7 @@ use pop3kit::{Message, Request, Server, ServerConfig};
 use crate::config::is_loopback;
 use crate::guard::Permit;
 use crate::host::Shared;
+use crate::log;
 use crate::message::{self, Content};
 use crate::tls;
 
@@ -346,7 +347,7 @@ impl Connection<'_> {
                 account
             }
             Verdict::Accepted(_) | Verdict::Refused => {
-                eprintln!("sign-in refused from {}", self.peer.ip());
+                log::limited(format_args!("sign-in refused from {}", self.peer.ip()));
                 self.failures += 1;
                 let next = self.refuse("[AUTH] invalid user name or password");
                 return if self.failures >= self.shared.settings.auth_failures {
@@ -375,7 +376,7 @@ impl Connection<'_> {
             Ok(opened) => opened,
             Err(StoreError::Locked) => return self.refuse("[IN-USE] maildrop already locked"),
             Err(e) => {
-                eprintln!("cannot open the maildrop of {account}: {e}");
+                log::limited(format_args!("cannot open the maildrop of {account}: {e}"));
                 return self.refuse(if e == StoreError::CorruptState {
                     "[SYS/PERM] cannot open the maildrop"
                 } else {
@@ -396,7 +397,7 @@ impl Connection<'_> {
         if self.server.accept_with(messages).is_err() {
             return Next::Close;
         }
-        eprintln!("{account} signed in from {}", self.peer.ip());
+        log::line(format_args!("{account} signed in from {}", self.peer.ip()));
         self.held = Some(Held { account, lock, ids });
         self.signed_in = true;
         Next::Continue
@@ -425,7 +426,7 @@ impl Connection<'_> {
             Ok(Content::Text { .. }) => None,
             Err(StoreError::NoSuchMessage) => Some("no such message"),
             Err(e) => {
-                eprintln!("cannot read a message of {account}: {e}");
+                log::limited(format_args!("cannot read a message of {account}: {e}"));
                 Some("[SYS/TEMP] cannot read the message")
             }
         };

@@ -12,6 +12,7 @@ use mxkit_host::{Identity, MailStore};
 
 use crate::config::{Settings, is_loopback};
 use crate::guard::{ACCOUNTS, Bounds, CAPACITY, Guard, MAX_DELAY};
+use crate::log;
 use crate::session;
 use crate::tls::{Certificate, TlsError};
 
@@ -100,7 +101,9 @@ impl Host {
         let certificate = Certificate::load(&settings.tls_certificate, &settings.tls_key)
             .map_err(StartError::Tls)?;
         if certificate.is_rsa() {
-            eprintln!("warning: RSA signing here has no blinding; prefer an ECDSA certificate");
+            log::line(format_args!(
+                "warning: RSA signing here has no blinding; prefer an ECDSA certificate"
+            ));
         }
         let mut listeners = Vec::new();
         for (addresses, implicit_tls) in [(&settings.listen_tls, true), (&settings.listen, false)] {
@@ -169,7 +172,7 @@ impl Host {
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {}
                     // Running out of descriptors and the like: report, and do not spin.
                     Err(e) => {
-                        eprintln!("accept failed: {e}");
+                        log::limited(format_args!("accept failed: {e}"));
                     }
                 }
             }
@@ -194,9 +197,10 @@ impl Host {
             // Best effort, on the accept thread: a few octets into an empty socket buffer. On a TLS port there is
             // nothing a refused peer could read, so it is only dropped.
             if !implicit_tls {
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
                 let _ = stream.write_all(b"-ERR [SYS/TEMP] too many connections\r\n");
             }
-            eprintln!("refused {}: connection limit", peer.ip());
+            log::limited(format_args!("refused {}: connection limit", peer.ip()));
             return None;
         };
         let shared = Arc::clone(&self.shared);
@@ -204,10 +208,14 @@ impl Host {
             .name("pop3-connection".into())
             .spawn(move || {
                 if let Err(e) = session::serve(&shared, permit, stream, peer, implicit_tls) {
-                    eprintln!("connection from {} ended: {}", peer.ip(), e.kind());
+                    log::limited(format_args!(
+                        "connection from {} ended: {}",
+                        peer.ip(),
+                        e.kind()
+                    ));
                 }
             })
-            .map_err(|e| eprintln!("cannot start a thread: {e}"))
+            .map_err(|e| log::limited(format_args!("cannot start a thread: {e}")))
             .ok()
     }
 }
