@@ -4,7 +4,7 @@
 
 use std::io::{self, BufReader, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use mxkit_core::base64;
@@ -20,7 +20,9 @@ use crate::tls;
 
 /// How often a waiting connection looks at the clock and the stop flag.
 const TICK: Duration = Duration::from_millis(200);
-/// The longest a write may make no progress.
+/// The longest one call to write may wait, which also bounds how soon a stopping server gives up on a client that
+/// reads nothing. A write that times out ends the session: the operating system does not say how much of it was
+/// sent, so it could not be taken up again.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 /// The longest a TLS handshake may take, when the sign-in time is not shorter.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -50,6 +52,8 @@ struct Connection<'a> {
     tls: Option<tls::Session>,
     server: Server,
     held: Option<Held>,
+    /// A sign-in has succeeded: the login timeout no longer applies.
+    signed_in: bool,
     /// Failed sign-ins on this connection.
     failures: u32,
     /// An `STLS` handshake is under way.
@@ -98,6 +102,7 @@ pub(crate) fn serve(
         tls,
         server: Server::new(config, Vec::new()),
         held: None,
+        signed_in: false,
         failures: 0,
         upgrading: false,
         connected: now,
@@ -161,7 +166,8 @@ impl Connection<'_> {
         };
         let received = session.receive(data);
         // Handshake flights, and the alert of a failure.
-        self.stream.write_all(&session.take_output())?;
+        let flights = session.take_output();
+        self.write(&flights)?;
         if received.established {
             self.answered = Instant::now();
             // Before the protocol sees anything that came inside TLS.
@@ -178,28 +184,40 @@ impl Connection<'_> {
         })
     }
 
-    fn expired(&self) -> bool {
+    /// The instant after which the connection is given up, whatever it is doing: reading, waiting, or writing to a
+    /// client that does not read.
+    fn deadline(&self) -> Instant {
         let settings = &self.shared.settings;
-        if self.tls.as_ref().is_some_and(|t| !t.is_established())
-            && self.handshake_began.elapsed() > HANDSHAKE_TIMEOUT.min(settings.login_timeout)
-        {
-            return true;
+        let mut at = self.answered + settings.idle_timeout;
+        if !self.signed_in {
+            at = at.min(self.connected + settings.login_timeout);
         }
-        if self.held.is_none() && self.connected.elapsed() > settings.login_timeout {
-            return true;
+        if self.tls.as_ref().is_some_and(|t| !t.is_established()) {
+            at = at.min(self.handshake_began + HANDSHAKE_TIMEOUT.min(settings.login_timeout));
         }
-        self.answered.elapsed() > settings.idle_timeout
+        at
+    }
+
+    fn expired(&self) -> bool {
+        Instant::now() > self.deadline()
+    }
+
+    /// Write octets to the socket, which are TLS records when the connection has TLS, and give up at the deadline.
+    fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        let deadline = self.deadline();
+        write_by(&mut self.stream, data, deadline, &self.shared.stop)
     }
 
     /// Write protocol octets, through TLS when the connection has it.
     fn send(&mut self, data: &[u8]) -> io::Result<()> {
         match &mut self.tls {
-            None => self.stream.write_all(data)?,
+            None => self.write(data)?,
             Some(session) => {
                 if !session.send(data) {
                     return Err(io::Error::other("TLS can no longer send"));
                 }
-                self.stream.write_all(&session.take_output())?;
+                let records = session.take_output();
+                self.write(&records)?;
             }
         }
         self.answered = Instant::now();
@@ -224,7 +242,8 @@ impl Connection<'_> {
         self.flush()?;
         if let Some(session) = &mut self.tls {
             session.close();
-            self.stream.write_all(&session.take_output())?;
+            let alert = session.take_output();
+            self.write(&alert)?;
         }
         // A connection that is gone already is closed.
         let _ = self.stream.shutdown(Shutdown::Write);
@@ -232,6 +251,8 @@ impl Connection<'_> {
     }
 
     fn answer(&mut self, request: Request) -> io::Result<Next> {
+        // A command is activity, and the time the answer takes to leave is not the client's idleness.
+        self.answered = Instant::now();
         Ok(match request {
             Request::Password { name, password } => self.sign_in(&name, password.expose(), None),
             Request::Auth { initial: None, .. } => {
@@ -357,6 +378,7 @@ impl Connection<'_> {
         }
         eprintln!("{account} signed in from {}", self.peer.ip());
         self.held = Some(Held { account, lock, ids });
+        self.signed_in = true;
         Next::Continue
     }
 
@@ -446,6 +468,38 @@ impl Connection<'_> {
         // The request was for this; a refusal would leave the answer unsaid and the connection closing.
         let _ = self.server.updated(all);
     }
+}
+
+/// Write all of `data` to a socket by `deadline`. A client that reads nothing, or one octet at a time, cannot keep the
+/// connection past it: each call to write waits no longer than what is left, and one that makes no progress in that
+/// time ends the write with an error, as does the deadline or a stop after any write that leaves something unsent.
+fn write_by(
+    stream: &mut TcpStream,
+    mut data: &[u8],
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    while !data.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        // Zero is not a timeout, it is an error.
+        stream.set_write_timeout(Some(left.clamp(Duration::from_millis(1), WRITE_TIMEOUT)))?;
+        match stream.write(data) {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            // A timeout is a client that is not reading.
+            Err(e) => return Err(e),
+        }
+        if !data.is_empty() {
+            if stop.load(Ordering::SeqCst) {
+                return Err(io::Error::other("the server is stopping"));
+            }
+            if Instant::now() >= deadline {
+                return Err(ErrorKind::TimedOut.into());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `local@domain` as an account.

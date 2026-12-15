@@ -319,6 +319,19 @@ fn what_is_piped_behind_stls_is_never_run() {
     assert_eq!(raw.rest(), "");
 }
 
+/// `STLS` is not answered while anything is buffered behind it (RFC 2595 section 4): the command is refused by ending the
+/// connection, and nothing after it is read as a command or as TLS.
+#[test]
+fn a_command_in_the_same_write_as_stls_ends_the_session() {
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, "");
+    let mut raw = Raw::connect(server.stls);
+    raw.line();
+    raw.send(b"STLS\r\nCAPA\r\n");
+    // Neither the `+OK` of STLS nor the capability list is sent.
+    assert_eq!(raw.rest(), "");
+}
+
 #[test]
 fn a_password_outside_tls_needs_the_setting() {
     let scratch = Scratch::new();
@@ -736,4 +749,64 @@ fn a_large_message_is_read_as_it_is_sent() {
     raw.0.read_exact(&mut rest).unwrap();
     assert_eq!(&rest[..large.len()], &large[..]);
     assert_eq!(&rest[large.len()..], b".\r\n");
+}
+
+/// Pipeline `CAPA` and read nothing, until the server can take no more.
+fn flood_without_reading(raw: &mut Raw) {
+    let stream = raw.0.get_mut();
+    stream
+        .set_write_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let chunk = "CAPA\r\n".repeat(10_000);
+    let start = Instant::now();
+    // The buffers of both ends fill, or the server has given up on the client; either ends the writes.
+    while stream.write(chunk.as_bytes()).is_ok() {
+        assert!(start.elapsed() < Duration::from_secs(60), "never filled");
+    }
+}
+
+/// A new connection that is greeted, once the one slot of an address is free.
+fn wait_for_slot(address: SocketAddr) -> Raw {
+    let start = Instant::now();
+    loop {
+        let mut raw = Raw::connect(address);
+        let mut line = String::new();
+        if raw.0.read_line(&mut line).is_ok() && line.starts_with("+OK") {
+            return raw;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "the slot is still held"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The timeouts hold for a client that stops reading, which blocks the server in a write.
+#[test]
+fn a_client_that_reads_nothing_does_not_hold_its_slot_past_the_login_timeout() {
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, "login-timeout 2\nmax-per-peer 1\n");
+    let mut stalled = Raw::connect(server.stls);
+    flood_without_reading(&mut stalled);
+    // `stalled` is still open: it is the server that let go.
+    let free = wait_for_slot(server.stls);
+    drop((free, stalled));
+}
+
+#[test]
+fn a_signed_in_client_that_reads_nothing_does_not_hold_the_maildrop_past_the_idle_timeout() {
+    let scratch = Scratch::new();
+    let server = Running::start(
+        &scratch,
+        "idle-timeout 2\nmax-per-peer 1\nallow-cleartext-auth on\n",
+    );
+    let mut stalled = Raw::connect(server.stls);
+    stalled.sign_in();
+    flood_without_reading(&mut stalled);
+    let mut free = wait_for_slot(server.stls);
+    // The maildrop is free as well.
+    assert!(free.say(&format!("USER {ALICE}")).starts_with("+OK"));
+    assert!(free.say(&format!("PASS {PASSWORD}")).starts_with("+OK"));
+    drop(stalled);
 }
