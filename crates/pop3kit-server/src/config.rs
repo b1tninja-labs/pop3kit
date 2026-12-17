@@ -139,7 +139,7 @@ impl Settings {
     /// | `idle-timeout` | seconds, 1 to 86400; RFC 1939 section 3 asks for at least 600 | 600 |
     /// | `login-timeout` | seconds from connecting to signing in, 1 to 3600 | 60 |
     /// | `auth-failures` | failed sign-ins on one connection, 1 to 100 | 3 |
-    /// | `auth-failures-per-window` | failed sign-ins of one account from one address before its attempts wait 1, 2, 4 ... at most 30 seconds each (or half the login timeout); ten times as many from one address slow all of its attempts; no password is refused; 1 to 100000 | 10 |
+    /// | `auth-failures-per-window` | failed sign-ins of one account from one address before its attempts wait 1, 2, 4 ... at most 30 seconds each (or half the login timeout); ten times as many from one address slow all of its attempts, by the same at most, and refuse none; attempts at one account from one address that would wait longer than that are answered with `-ERR [SYS/TEMP]` without the password being checked; 1 to 100000 | 10 |
     /// | `window` | seconds, 1 to 2592000 | 3600 |
     /// | `max-messages` | 1 to 200000 | 20000 |
     ///

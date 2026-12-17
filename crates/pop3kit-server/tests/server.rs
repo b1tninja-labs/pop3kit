@@ -582,6 +582,69 @@ fn failed_sign_ins_slow_an_account_and_close_a_connection_but_refuse_nobody() {
     assert_eq!(identity.1.load(Ordering::SeqCst), 5);
 }
 
+/// The wait the server imposes is not taken out of the time to sign in: four wrong passwords make the fifth wait,
+/// and the right one is looked at though the whole takes longer than the login timeout.
+#[test]
+fn a_correct_password_is_not_lost_to_the_login_timeout_for_a_throttle() {
+    let scratch = Scratch::new();
+    // The greatest wait is half the login timeout, 2 s. Waits of 0, 0, 1, 2 and 2 s add up to 5 s.
+    let server = Running::start(
+        &scratch,
+        "login-timeout 4\nauth-failures 5\nauth-failures-per-window 1\nallow-cleartext-auth on\n",
+    );
+    let mut raw = Raw::connect(server.stls);
+    raw.line();
+    let start = Instant::now();
+    for _ in 0..4 {
+        assert!(raw.say(&format!("USER {ALICE}")).starts_with("+OK"));
+        assert!(raw.say("PASS wrong").starts_with("-ERR [AUTH]"));
+    }
+    assert!(raw.say(&format!("USER {ALICE}")).starts_with("+OK"));
+    assert!(raw.say(&format!("PASS {PASSWORD}")).starts_with("+OK"));
+    assert!(start.elapsed() > Duration::from_secs(4));
+}
+
+/// Many connections guessing at one account from one address are not released together: those whose turn is within the
+/// greatest wait are queued, and the rest are answered, after it, without their password being looked at.
+#[test]
+fn guesses_at_one_account_from_many_connections_are_queued_and_the_rest_turned_away() {
+    let scratch = Scratch::new();
+    let identity = Arc::new(Counted(scratch.users(), AtomicUsize::new(0)));
+    let settings = scratch.settings(
+        "login-timeout 4\nauth-failures 5\nauth-failures-per-window 1\nallow-cleartext-auth on\n",
+    );
+    let server = Running::with(settings, identity.clone(), Arc::new(scratch.store()));
+    let mut all: Vec<Raw> = (0..4)
+        .map(|_| {
+            let mut raw = Raw::connect(server.stls);
+            raw.line();
+            raw
+        })
+        .collect();
+    // All at once, before any wait is over. Turns of 0, 0 and 1 s are within the greatest wait, a fourth is not.
+    for raw in &mut all {
+        raw.send(format!("USER {ALICE}\r\nPASS wrong\r\n").as_bytes());
+    }
+    let mut turned_away = 0;
+    for raw in &mut all {
+        assert!(raw.line().starts_with("+OK"));
+        let answer = raw.line();
+        if answer.starts_with("-ERR [SYS/TEMP]") {
+            turned_away += 1;
+        } else {
+            assert!(answer.starts_with("-ERR [AUTH]"), "{answer}");
+        }
+    }
+    assert_eq!(turned_away, 1);
+    // The password of the one turned away was not looked at.
+    assert_eq!(identity.1.load(Ordering::SeqCst), 3);
+    // Another account at the address is not in that queue.
+    let mut bob = Raw::connect(server.stls);
+    bob.line();
+    assert!(bob.say("USER bob@example.org").starts_with("+OK"));
+    assert!(bob.say(&format!("PASS {PASSWORD}")).starts_with("+OK"));
+}
+
 #[test]
 fn connections_are_bounded() {
     let scratch = Scratch::new();

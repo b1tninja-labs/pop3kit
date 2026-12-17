@@ -6,13 +6,24 @@
 //! # Failed sign-ins slow a peer down; they never lock anybody out
 //!
 //! Refusing every password from an address that has failed too often hands anyone behind it, a NAT or a /64, the
-//! means to lock out everybody else there, the right password included. So no sign-in is refused here. Failures are
-//! counted twice, for the pair of the address and the account name tried, and for the address alone. Past a number
-//! of them (`failures` for the pair, ten times as many for the address, so that one user's typing, or an attacker's
-//! guesses at one account, do not slow the neighbours) the attempts are spaced out: each is told to wait 1 s, 2 s,
-//! 4 s and so on after the one before it, up to `max_delay`. The spacing is reserved when an attempt asks, so
-//! connections opened in parallel queue behind one another rather than multiplying the rate. A correct password
-//! waits like a wrong one, never longer than `max_delay`, and failures are forgotten after the window.
+//! means to lock out everybody else there, the right password included. So the password of an account is never
+//! refused for what other accounts have done. Failures are counted twice, for the pair of the address and the
+//! account name tried, and for the address alone. Past a number of them (`failures` for the pair, ten times as many
+//! for the address, so that one user's typing, or an attacker's guesses at one account, do not slow the neighbours)
+//! the attempts are spaced out: each is told to wait 1 s, 2 s, 4 s and so on after the one before it, up to
+//! `max_delay`. The spacing is reserved when an attempt asks, so connections opened in parallel queue behind one
+//! another rather than multiplying the rate. Failures are forgotten after the window.
+//!
+//! The two counts are bounded differently:
+//!
+//! - The queue of one pair holds the attempts whose turn comes within `max_delay`, which is few once the spacing has
+//!   grown. An attempt that would have to wait longer is not queued and not counted: it is [`full`](Attempt::full),
+//!   waits `max_delay`, and is told to try again later without its password being looked at. So the guesses at one
+//!   account from one address come no faster than the spacing, however many connections are opened. The one who is
+//!   turned away is somebody trying the same account from the same address while it is being guessed at.
+//! - The address as a whole only ever delays, by at most `max_delay`, and refuses nothing, since that would refuse
+//!   the right password of accounts that have not been guessed at. How fast an address can try different accounts
+//!   is bounded by the connections it may hold, not by this count.
 //!
 //! The account name is only remembered as a keyed 64-bit hash, so what a client typed into the name field, often a
 //! password, is not kept, and the table cannot be made to hold long names. At most `accounts` pairs are remembered.
@@ -35,6 +46,10 @@ const ADDRESS_FACTOR: u32 = 10;
 const FIRST_DELAY: Duration = Duration::from_secs(1);
 /// The doublings after which the wait stays as it is.
 const DOUBLINGS: u32 = 5;
+/// The part of the pairs, as one over, that is made room for at once when the table is full.
+const EVICT_FRACTION: usize = 16;
+/// How many failure counts are told apart when choosing what to forget.
+const LEVELS: usize = 65;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Bounds {
@@ -56,7 +71,8 @@ struct Throttle {
     /// Sign-ins tried and not successful, since `since`. One under way counts.
     failures: u32,
     since: Instant,
-    /// The earliest time the next attempt may start.
+    /// The earliest time the next attempt may start. It is never more than `max_delay` plus one spacing past the
+    /// time of the last attempt, so it cannot run away.
     next: Instant,
 }
 
@@ -73,13 +89,27 @@ impl Throttle {
         self.failures > 0 && now.saturating_duration_since(self.since) < window
     }
 
-    /// Count an attempt, and say when it may begin: not before the ones reserved already, and not later than
-    /// `max_delay` from `now`. The attempt after it is held back by what its own number of failures earns.
-    fn reserve(&mut self, now: Instant, bounds: &Bounds, free: u32) -> Instant {
+    /// Count an attempt, and say when it may begin: not before the ones reserved already. Not later than
+    /// `max_delay` from `now` either; an attempt whose turn is later than that is not counted and `None` when
+    /// `queue` says to refuse it, and starts at the bound, as if it were the last of the queue, when it does not.
+    /// The attempt after it is held back by what its own number of failures earns.
+    fn reserve(
+        &mut self,
+        now: Instant,
+        bounds: &Bounds,
+        free: u32,
+        queue: Queue,
+    ) -> Option<Instant> {
         if !self.current(now, bounds.window) {
             (self.failures, self.since) = (0, now);
         }
-        let start = self.next.clamp(now, now + bounds.max_delay);
+        let mut start = self.next.max(now);
+        if start > now + bounds.max_delay {
+            match queue {
+                Queue::Refuse => return None,
+                Queue::Cap => start = now + bounds.max_delay,
+            }
+        }
         let gap = if self.failures < free {
             Duration::ZERO
         } else {
@@ -88,8 +118,17 @@ impl Throttle {
         };
         self.next = start + gap;
         self.failures = self.failures.saturating_add(1);
-        start
+        Some(start)
     }
+}
+
+/// What a count does with an attempt that could only be served after `max_delay`.
+#[derive(Debug, Clone, Copy)]
+enum Queue {
+    /// Leave it out: it is not counted.
+    Refuse,
+    /// Delay it by `max_delay`, and no more.
+    Cap,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -103,6 +142,52 @@ struct Table {
     open: usize,
     peers: HashMap<IpAddr, Peer>,
     accounts: HashMap<(IpAddr, u64), Throttle>,
+    /// Full passes over `accounts` made to find room, which tests count.
+    #[cfg(test)]
+    scans: u32,
+}
+
+impl Table {
+    /// Room for one more pair. A table that is full is cleared of the pairs whose failures are forgotten, and when
+    /// that frees fewer than a sixteenth of it, of the pairs with the fewest failures, which have cost their peers
+    /// least, up to a sixteenth of it. So the passes over the whole table, which hold the lock, come once for every
+    /// few thousand new names however many are tried, and not once for each.
+    fn make_room(&mut self, now: Instant, bounds: &Bounds) {
+        if self.accounts.len() < bounds.accounts {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.scans += 1;
+        }
+        let batch = (bounds.accounts / EVICT_FRACTION).max(1);
+        self.accounts.retain(|_, t| t.current(now, bounds.window));
+        let free = bounds.accounts.saturating_sub(self.accounts.len());
+        if free >= batch {
+            return;
+        }
+        let need = batch - free;
+        // The failures, counted in buckets of one each up to the last, which is for the rest.
+        let bucket = |t: &Throttle| (t.failures as usize).min(LEVELS - 1);
+        let mut counts = [0_usize; LEVELS];
+        for t in self.accounts.values() {
+            counts[bucket(t)] += 1;
+        }
+        let (mut level, mut below) = (0, 0);
+        while level < LEVELS - 1 && below + counts[level] < need {
+            below += counts[level];
+            level += 1;
+        }
+        let mut quota = need - below;
+        self.accounts.retain(|_, t| match bucket(t).cmp(&level) {
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal if quota > 0 => {
+                quota -= 1;
+                false
+            }
+            _ => true,
+        });
+    }
 }
 
 #[derive(Debug)]
@@ -122,8 +207,12 @@ pub(crate) struct Permit {
 /// A sign-in that was counted. Give it to [`Permit::succeeded`] if it did not fail.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Attempt {
-    /// How long to wait before looking at the password.
+    /// How long to wait before looking at the password, or before answering when it is `full`. At most `max_delay`.
     pub(crate) wait: Duration,
+    /// The queue of this account at this address was full. The password is not to be looked at: answer, after the
+    /// wait, that it is too soon to try again. Nothing was counted, so this is not given to
+    /// [`Permit::succeeded`].
+    pub(crate) full: bool,
     name: u64,
 }
 
@@ -189,8 +278,8 @@ impl Guard {
 
 impl Permit {
     /// Count a sign-in as `name` about to be tried, and say how long it is to wait. The password is looked at when
-    /// it has waited, however many have failed. One that succeeds is given back with
-    /// [`succeeded`](Self::succeeded).
+    /// it has waited, however many have failed, unless the queue of this account at this address is
+    /// [`full`](Attempt::full). One that succeeds is given back with [`succeeded`](Self::succeeded).
     pub(crate) fn attempt(&self, name: &str, now: Instant) -> Attempt {
         let guard = &*self.guard;
         let bounds = guard.bounds;
@@ -202,30 +291,29 @@ impl Permit {
         let name = hasher.finish();
         let mut table = guard.table();
         let table = &mut *table;
-        let mut start = now;
-        if let Some(peer) = table.peers.get_mut(&self.key) {
-            let free = bounds.failures.saturating_mul(ADDRESS_FACTOR);
-            start = start.max(peer.failures.reserve(now, &bounds, free));
-        }
         let pair = (self.key, name);
-        if !table.accounts.contains_key(&pair) && table.accounts.len() >= bounds.accounts {
-            table.accounts.retain(|_, t| t.current(now, bounds.window));
-            if table.accounts.len() >= bounds.accounts {
-                // The pair with the fewest failures is the one that has cost the peer least.
-                let least = table
-                    .accounts
-                    .iter()
-                    .min_by_key(|(_, t)| t.failures)
-                    .map(|(k, _)| *k);
-                if let Some(least) = least {
-                    table.accounts.remove(&least);
-                }
-            }
+        if !table.accounts.contains_key(&pair) {
+            table.make_room(now, &bounds);
         }
         let throttle = table.accounts.entry(pair).or_insert(Throttle::new(now));
-        start = start.max(throttle.reserve(now, &bounds, bounds.failures));
+        let Some(mut start) = throttle.reserve(now, &bounds, bounds.failures, Queue::Refuse) else {
+            return Attempt {
+                wait: bounds.max_delay,
+                full: true,
+                name,
+            };
+        };
+        if let Some(peer) = table.peers.get_mut(&self.key) {
+            let free = bounds.failures.saturating_mul(ADDRESS_FACTOR);
+            start = start.max(
+                peer.failures
+                    .reserve(now, &bounds, free, Queue::Cap)
+                    .unwrap_or(start),
+            );
+        }
         Attempt {
             wait: start.saturating_duration_since(now),
+            full: false,
             name,
         }
     }
@@ -306,7 +394,8 @@ mod tests {
         let guard = Guard::new(bounds());
         let now = Instant::now();
         let permit = guard.connect(ip("192.0.2.1"), now).unwrap();
-        // Two failures are free, then each attempt waits twice as long as the one before, up to the greatest wait.
+        // Two failures are free, then each attempt waits twice as long as the one before. What would wait more than
+        // the greatest wait is turned away, after that wait.
         assert_eq!(
             waits(&permit, &["alice"; 9], now),
             [0, 0, 0, 1, 3, 7, 15, 30, 30].map(secs)
@@ -320,18 +409,88 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_refused_however_many_fail_and_a_wait_is_bounded() {
+    fn a_wait_is_bounded_however_many_fail() {
         let guard = Guard::new(bounds());
         let now = Instant::now();
         let permit = guard.connect(ip("192.0.2.1"), now).unwrap();
         for i in 0..1000 {
-            // `attempt` has no way to say no: it only says how long to wait, and never longer than the bound.
+            // Whatever is said, the wait is never longer than the bound.
             let name = ["alice", "bob", "carol"][i % 3];
             assert!(permit.attempt(name, now).wait <= bounds().max_delay);
         }
-        // The right password of anyone waits at most that long, now and at the end of the window.
-        assert!(permit.attempt("dave", now).wait <= bounds().max_delay);
+        // The right password of anyone else waits at most that long and is looked at, now and at the end of the
+        // window.
+        let dave = permit.attempt("dave", now);
+        assert!(dave.wait <= bounds().max_delay && !dave.full);
         assert_eq!(permit.attempt("dave", now + secs(60)).wait, Duration::ZERO);
+    }
+
+    #[test]
+    fn the_queue_of_one_account_is_bounded_and_the_rest_are_turned_away() {
+        let guard = Guard::new(bounds());
+        let now = Instant::now();
+        let permit = guard.connect(ip("192.0.2.1"), now).unwrap();
+        // Forty at once, as from forty connections: those whose turn comes within the greatest wait are queued, in
+        // order, and the rest are turned away after the greatest wait, not released together.
+        let all: Vec<Attempt> = (0..40).map(|_| permit.attempt("alice", now)).collect();
+        let queued: Vec<u64> = all
+            .iter()
+            .filter(|a| !a.full)
+            .map(|a| a.wait.as_secs())
+            .collect();
+        assert_eq!(queued, [0, 0, 0, 1, 3, 7, 15]);
+        assert!(
+            all.iter()
+                .filter(|a| a.full)
+                .all(|a| a.wait == bounds().max_delay)
+        );
+        assert_eq!(all.iter().filter(|a| a.full).count(), 33);
+        // The turns that were turned away took none: when the queue has run down, the next is queued again.
+        let later = permit.attempt("alice", now + secs(30));
+        assert!(!later.full);
+        // A turned-away attempt was not a guess, so it did not make the spacing longer than it had grown.
+        assert!(later.wait <= bounds().max_delay);
+        // Nobody else is turned away for it: not another account, not another address.
+        assert!(!permit.attempt("bob", now).full);
+        let other = guard.connect(ip("192.0.2.9"), now).unwrap();
+        assert!(!other.attempt("alice", now).full);
+    }
+
+    #[test]
+    fn an_address_only_delays_and_never_turns_an_account_away() {
+        let guard = Guard::new(Bounds {
+            accounts: 1000,
+            ..bounds()
+        });
+        let now = Instant::now();
+        let permit = guard.connect(ip("192.0.2.1"), now).unwrap();
+        for i in 0..500 {
+            let attempt = permit.attempt(&format!("user{i}"), now);
+            assert!(!attempt.full && attempt.wait <= bounds().max_delay);
+        }
+        assert!(!permit.attempt("fresh", now).full);
+    }
+
+    #[test]
+    fn making_room_is_amortised_and_keeps_what_failed_most() {
+        let guard = Guard::new(Bounds {
+            accounts: 160,
+            ..bounds()
+        });
+        let now = Instant::now();
+        let permit = guard.connect(ip("192.0.2.1"), now).unwrap();
+        for _ in 0..5 {
+            let _ = permit.attempt("alice", now);
+        }
+        for i in 0..2000 {
+            let _ = permit.attempt(&format!("name{i}"), now);
+            assert!(guard.table().accounts.len() <= 160);
+        }
+        // A sixteenth is made room for at once, so there is a pass for each ten new names, not for each.
+        let scans = guard.table().scans;
+        assert!((1..=2000 / 10 + 1).contains(&scans), "{scans}");
+        // The one that failed most is still known.
+        assert!(permit.attempt("alice", now).wait > Duration::ZERO);
     }
 
     #[test]
