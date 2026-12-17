@@ -134,20 +134,22 @@ path is in place; the first milestone was built alongside it.
 | [ok] | `pop3.host.failure-address`: an address that fails across many accounts is slowed as a whole | AGENTS.md invariant 4 | `crates/pop3kit-server/src/guard.rs::an_address_that_fails_across_many_accounts_is_slowed_as_a_whole` |
 | [ok] | `pop3.host.accounts`: the (address, account) pairs remembered are bounded | AGENTS.md invariant 4 | `crates/pop3kit-server/src/guard.rs::the_accounts_remembered_are_bounded` |
 | [ok] | `pop3.host.failure-cap`: a wait is at most 15 s, or half the login timeout when that is less | NIST SP 800-63B-4 §3.2.2; AGENTS.md invariant 4 | `crates/pop3kit-server/src/guard.rs::a_wait_is_the_cap_or_half_the_login_timeout_whichever_is_less` |
-| [ok] | `pop3.host.failure-repeat`: repeating one wrong password does not count again or lengthen the delay | AGENTS.md invariant 4 | `crates/pop3kit-server/src/guard.rs::repeating_one_wrong_password_does_not_escalate` |
+| [ok] | `pop3.host.failure-repeat`: repeating one wrong password is not a new guess: it waits zero, behind any queue, does not count again and reserves no turn | AGENTS.md invariant 4 | `crates/pop3kit-server/src/guard.rs::repeating_one_wrong_password_does_not_escalate` |
 | [ok] | `pop3.host.failure-different`: different wrong passwords escalate, per account and per address | AGENTS.md invariant 4 | `crates/pop3kit-server/src/guard.rs::different_wrong_passwords_escalate` |
 | [ok] | `pop3.host.failure-recent`: only the last ten wrong passwords of a pair are told from new guesses | AGENTS.md invariant 4 | `crates/pop3kit-server/src/guard.rs::only_the_last_ten_wrong_passwords_are_told_from_new_guesses` |
 | [ok] | `pop3.host.failure-recent-bound`: the passwords remembered of a pair are bounded, and a pair is of fixed size | AGENTS.md invariant 4 | `crates/pop3kit-server/src/guard.rs::the_recent_passwords_of_a_pair_are_bounded` |
-| [ok] | `pop3.host.failure-recent-right`: a repeated password that is right is looked at and clears the pair | AGENTS.md invariant 4 | `crates/pop3kit-server/src/guard.rs::a_repeated_password_that_is_right_is_looked_at_and_clears_the_pair` |
+| [ok] | `pop3.host.failure-recent-right`: a repeated password that is right is looked at without a wait, behind any queue, and clears the pair | AGENTS.md invariant 4 | `crates/pop3kit-server/src/guard.rs::a_repeated_password_that_is_right_is_looked_at_and_clears_the_pair` |
 | [ok] | `pop3.host.failure-clear`: the right password after failures clears the pair | AGENTS.md invariant 4 | `crates/pop3kit-server/src/guard.rs::the_right_password_after_failures_clears_the_pair` |
 | [ok] | `pop3.host.failure-unchecked`: an attempt that could not be checked is given back and its password not remembered as wrong | AGENTS.md invariant 4 | `crates/pop3kit-server/src/guard.rs::an_attempt_that_could_not_be_checked_is_given_back_and_not_remembered` |
 | [ok] | `pop3.host.failure-window-forget`: the remembered passwords go with the failures after the window | AGENTS.md invariant 4 | `crates/pop3kit-server/src/guard.rs::the_failures_are_forgotten_with_their_passwords_after_the_window` |
-| [ok] | `pop3.host.failure-secret`: the hashes of passwords are never shown by Debug | AGENTS.md invariant 7 | `crates/pop3kit-server/src/guard.rs::the_hashes_of_passwords_are_not_shown` |
+| [ok] | `pop3.host.failure-secret`: the hashes of passwords and of names are never shown by Debug | AGENTS.md invariant 7 | `crates/pop3kit-server/src/guard.rs::the_hashes_of_passwords_are_not_shown` |
 | [ok] | `pop3.host.trusted`: a trusted network is not delayed and not counted, and its connections stay limited | AGENTS.md invariant 4 | `crates/pop3kit-server/src/guard.rs::trusted_networks_are_not_delayed_and_not_counted` |
 | [ok] | `pop3.host.trusted-config`: trusted-networks is read strictly, and a trusted client is not slowed | AGENTS.md invariant 4 | `crates/pop3kit-server/tests/server.rs::trusted_networks_are_not_slowed_and_the_setting_is_read_strictly` |
-| [ok] | `pop3.host.trusted-parse`: a network holds the addresses of its prefix and family, and is read strictly | AGENTS.md invariant 4 | `crates/pop3kit-server/src/config.rs::a_network_holds_the_addresses_of_its_prefix_and_of_its_family` |
-| [ok] | `pop3.host.trusted-parse-bad`: a bad network is an error | AGENTS.md invariant 4 | `crates/pop3kit-server/src/config.rs::a_network_is_read_strictly` |
-| [ok] | `pop3.host.repeat-server`: a repeated wrong password is not slowed and different ones are | AGENTS.md invariant 4 | `crates/pop3kit-server/tests/server.rs::a_repeated_wrong_password_is_not_slowed_and_different_ones_are` |
+| [ok] | `pop3.host.trusted-parse`: a network holds the addresses of its prefix and family | AGENTS.md invariant 4 | `crates/pop3kit-server/src/network.rs::a_network_holds_the_addresses_of_its_prefix_and_of_its_family` |
+| [ok] | `pop3.host.trusted-parse-bad`: a bad network is an error and is never quoted: prefix 0, bits past the prefix, a sign or space or leading zeros in the prefix, a mapped prefix under 96 | AGENTS.md invariant 4 | `crates/pop3kit-server/src/network.rs::a_network_is_read_strictly_and_never_quoted` |
+| [ok] | `pop3.host.trusted-parse-mapped`: an IPv4-mapped network is the IPv4 network it holds | AGENTS.md invariant 4 | `crates/pop3kit-server/src/network.rs::an_ipv4_mapped_network_is_the_ipv4_network_it_holds` |
+| [ok] | `pop3.host.trusted-parse-list`: a list is separated by commas or white space, is not empty and has at most 64 networks | AGENTS.md invariant 4 | `crates/pop3kit-server/src/network.rs::a_list_is_separated_by_commas_or_white_space_and_bounded` |
+| [ok] | `pop3.host.repeat-server`: a repeated wrong password is not slowed, not even behind the queue of that account, and different ones are | AGENTS.md invariant 4 | `crates/pop3kit-server/tests/server.rs::a_repeated_wrong_password_is_not_slowed_and_different_ones_are` |
 | [ok] | `pop3.host.stalled-login`: a client that reads nothing does not hold its slot past the login timeout | AGENTS.md invariant 4 | `crates/pop3kit-server/tests/server.rs::a_client_that_reads_nothing_does_not_hold_its_slot_past_the_login_timeout` |
 | [ok] | `pop3.host.stalled-idle`: a signed-in client that reads nothing does not hold the maildrop past the idle timeout | AGENTS.md invariant 4 | `crates/pop3kit-server/tests/server.rs::a_signed_in_client_that_reads_nothing_does_not_hold_the_maildrop_past_the_idle_timeout` |
 | [ok] | `pop3.host.stls-same-write`: a command in the same write as STLS ends the session unanswered | RFC 2595 §4; AGENTS.md invariant 6 | `crates/pop3kit-server/tests/server.rs::a_command_in_the_same_write_as_stls_ends_the_session` |
@@ -165,6 +167,11 @@ path is in place; the first milestone was built alongside it.
 - **D6. Time to sign in.** `login-timeout`, 60 s, closes a connection that has not signed in, busy or not. RFC 1939 §3
   asks an inactivity timer to run 10 minutes or more; this is read as a different bound, and the idle timer defaults to
   600 s. Recommendation: keep.
+- **D7. One sign-in guard for the mail servers.** `crates/pop3kit-server/src/guard.rs` and `network.rs` are kept
+  byte-identical with those of `imapkit-server` (delay only, 15 s or half the login timeout at most, a repeat of one of
+  the last 10 wrong passwords of a pair waits zero and is not counted, `trusted-networks` that refuse a prefix of 0 and
+  bits past the prefix), so that they can be lifted into one shared crate without a merge. Recommendation: make that
+  crate when the owner agrees to a new one; until then change both files together.
 - **D1. APOP digest (built 2026-12-13).** No MD5 is written here. `cryptokit` provides it, opt-in, so
   `ApopDigest::compute` and `matches` are behind the cargo feature `apop`, off by default. Without it the caller
   supplies the 16 octets as before.

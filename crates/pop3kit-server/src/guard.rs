@@ -6,10 +6,11 @@
 //! # Failed sign-ins slow a peer down; nothing is ever refused
 //!
 //! Refusing a password because of the failures before it hands anyone behind the same address, a NAT or a /64, the
-//! means to lock everybody else out, the right password included. POP3 says nothing of it; the IMAP RFC 9051 section
-//! 11.7 asks a server to have mechanisms to "limit or delay" failed logins, and NIST SP 800-63B-4 section 3.2.2 asks
-//! for delays that grow and warns that a lockout can be turned against the user. So this guard only delays. [`Permit::attempt`] never says no: whatever has failed, the password is looked
-//! at after the wait it names, and the right one signs in.
+//! means to lock everybody else out, the right password included. RFC 1939 (POP3) says nothing of it; RFC 9051
+//! section 11.7 (IMAP) asks a server to have mechanisms to "limit or delay" failed logins, and NIST SP 800-63B-4
+//! section 3.2.2 asks for delays that grow and warns that a lockout can be turned against the user. So this guard
+//! only delays. [`Permit::attempt`] never says no: whatever has failed, the password is looked at after the wait it
+//! names, and the right one signs in.
 //!
 //! Failures are counted twice, for the pair of the address and the account name tried, and for the address alone.
 //! Past a number of them (`failures` for the pair, ten times as many for the address, so that one user's typing, or
@@ -30,11 +31,11 @@
 //! Somebody who types the same wrong password again, a mail client that retries it, is not punished like somebody
 //! who tries another each time (Dovecot's penalty makes the same exception). Per pair, the last [`RECENT`] failed
 //! passwords are remembered as 64-bit hashes keyed with a random key of this process; an attempt with a password
-//! among them waits for the turns reserved already, and is not counted: neither the failures of the pair nor of the
-//! address grow, and the spacing is not lengthened. Nothing is refused for it either, and a password that has
-//! failed and is later right is looked at like any other, and clears the pair when it is. A password costs nothing
-//! to repeat but gains no guess by it, and at most [`RECENT`] distinct wrong passwords can be cycled through that
-//! way.
+//! among them waits not at all, and is not counted: neither the failures of the pair nor of the address grow, and no
+//! turn is reserved, so the spacing is neither used up nor lengthened. Nothing is refused for it either, and a
+//! password that has failed and is later right is looked at like any other, and clears the pair when it is. A
+//! password costs nothing to repeat but gains no guess by it, and at most [`RECENT`] distinct wrong passwords can be
+//! cycled through that way.
 //!
 //! The hashes are not the passwords, are never printed (they are left out of every `Debug`), logged or compared in
 //! time that depends on them beyond a linear scan of ten words, and the key does not leave the process. Safe `std`
@@ -62,7 +63,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::config::Network;
+use crate::network::{Network, any_contains};
 
 /// Most peers remembered.
 pub(crate) const CAPACITY: usize = 10_000;
@@ -136,17 +137,12 @@ impl Throttle {
         over
     }
 
-    /// When an attempt that is not counted may start: not before the ones reserved already, and not later than
-    /// `max_delay` from `now`.
-    fn turn(&self, now: Instant, bounds: &Bounds) -> Instant {
-        self.next.max(now).min(now + bounds.max_delay)
-    }
-
-    /// Count an attempt, and say when it may begin: its [`turn`](Self::turn). The attempt after it is held back by
-    /// what its own number of failures earns, and by no more than `max_delay` from when this one starts.
+    /// Count an attempt, and say when it may begin: not before the ones reserved already, and not later than
+    /// `max_delay` from `now`. The attempt after it is held back by what its own number of failures earns, and by no
+    /// more than `max_delay` from when this one starts.
     fn reserve(&mut self, now: Instant, bounds: &Bounds, free: u32) -> Instant {
         self.expire(now, bounds.window);
-        let start = self.turn(now, bounds);
+        let start = self.next.clamp(now, now + bounds.max_delay);
         let gap = if self.failures < free {
             Duration::ZERO
         } else {
@@ -277,7 +273,6 @@ impl Table {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct Guard {
     bounds: Bounds,
     trusted: Vec<Network>,
@@ -285,6 +280,16 @@ pub(crate) struct Guard {
     names: RandomState,
     secrets: RandomState,
     table: Mutex<Table>,
+}
+
+/// The table, the hash keys and the trusted networks are left out: the table holds hashes of what clients typed.
+impl fmt::Debug for Guard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Guard")
+            .field("bounds", &self.bounds)
+            .field("trusted", &self.trusted.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// One open connection, released when dropped.
@@ -301,7 +306,7 @@ pub(crate) struct Permit {
 enum Counting {
     /// A new guess: counted for the pair and for the address, and its password remembered.
     Counted,
-    /// A wrong password of the pair that was tried lately: waits its turn and is not counted.
+    /// A wrong password of the pair that was tried lately: does not wait, is not counted, reserves no turn.
     Repeat,
     /// From a trusted network: not waiting and not counted.
     Exempt,
@@ -372,7 +377,7 @@ impl Guard {
     /// Room for one more connection from `peer`, or `None`.
     pub(crate) fn connect(self: &Arc<Self>, peer: IpAddr, now: Instant) -> Option<Permit> {
         let key = key(peer);
-        let exempt = self.trusted.iter().any(|network| network.contains(peer));
+        let exempt = any_contains(&self.trusted, peer);
         let bounds = self.bounds;
         let mut table = self.table();
         if table.open >= bounds.connections {
@@ -439,26 +444,24 @@ impl Permit {
         if entry.throttle.expire(now, bounds.window) {
             entry.recent.clear();
         }
-        let peer = table.peers.get_mut(&self.key).map(|p| &mut p.failures);
-        let (start, counting) = if entry.recent.contains(secret) {
-            // The turn it would have, with nothing reserved and nothing counted.
-            let mut start = entry.throttle.turn(now, &bounds);
-            if let Some(throttle) = peer {
-                start = start.max(throttle.turn(now, &bounds));
-            }
-            (start, Counting::Repeat)
-        } else {
-            entry.recent.push(secret);
-            let mut start = entry.throttle.reserve(now, &bounds, bounds.failures);
-            if let Some(throttle) = peer {
-                let free = bounds.failures.saturating_mul(ADDRESS_FACTOR);
-                start = start.max(throttle.reserve(now, &bounds, free));
-            }
-            (start, Counting::Counted)
-        };
+        if entry.recent.contains(secret) {
+            // Not a new guess: no wait, no count, no turn reserved.
+            return Attempt {
+                wait: Duration::ZERO,
+                counting: Counting::Repeat,
+                name,
+                secret,
+            };
+        }
+        entry.recent.push(secret);
+        let mut start = entry.throttle.reserve(now, &bounds, bounds.failures);
+        if let Some(peer) = table.peers.get_mut(&self.key) {
+            let free = bounds.failures.saturating_mul(ADDRESS_FACTOR);
+            start = start.max(peer.failures.reserve(now, &bounds, free));
+        }
         Attempt {
             wait: start.saturating_duration_since(now),
-            counting,
+            counting: Counting::Counted,
             name,
             secret,
         }
@@ -540,6 +543,17 @@ mod tests {
     /// The `n`th wrong password: each is another guess.
     fn guess(permit: &Permit, name: &str, n: usize, now: Instant) -> Attempt {
         permit.attempt(name, format!("guess{n}").as_bytes(), now)
+    }
+
+    /// The waits of guesses `numbers` of `alice`, one after the other.
+    fn waits_of_guesses(
+        permit: &Permit,
+        numbers: std::ops::Range<usize>,
+        now: Instant,
+    ) -> Vec<Duration> {
+        numbers
+            .map(|n| guess(permit, "alice", n, now).wait)
+            .collect()
     }
 
     /// The waits of `names` tried one after the other at `now`, each with a password of its own, none succeeding.
@@ -741,12 +755,24 @@ mod tests {
         assert_eq!(guess(&permit, "alice", 0, now).wait, Duration::ZERO);
         assert_eq!(guess(&permit, "alice", 1, now).wait, Duration::ZERO);
         assert_eq!(guess(&permit, "alice", 2, now).wait, secs(1));
-        // A repeat waits for the turns reserved already, it is not let through ahead of the queue, and it does not
-        // make it longer.
+        // A repeat is not a new guess: it waits for nothing, however long the queue of the pair and of the address
+        // is, it reserves no turn and it does not make the queue longer.
         let repeat = permit.attempt("alice", b"mistyped", now);
-        assert_eq!(repeat.wait, secs(3));
+        assert_eq!(repeat.wait, Duration::ZERO);
+        assert_eq!(pair_failures(&guard, "192.0.2.1", "alice"), 4);
+        assert_eq!(address_failures(&guard, "192.0.2.1"), 4);
+        // Letter case of the name does not make a repeat another pair.
+        let shouted = permit.attempt("ALICE", b"mistyped", now);
+        assert_eq!(shouted.wait, Duration::ZERO);
         assert_eq!(pair_failures(&guard, "192.0.2.1", "alice"), 4);
         assert_eq!(guess(&permit, "alice", 3, now).wait, secs(3));
+        // Not even at the longest queue there is.
+        let queue = waits_of_guesses(&permit, 4..9, now);
+        assert_eq!(queue.last(), Some(&bounds().max_delay));
+        assert_eq!(
+            permit.attempt("alice", b"mistyped", now).wait,
+            Duration::ZERO
+        );
     }
 
     #[test]
@@ -806,9 +832,13 @@ mod tests {
         let permit = guard.connect(ip("192.0.2.1"), now).unwrap();
         let first = permit.attempt("alice", b"was-wrong", now);
         assert_eq!(first.wait, Duration::ZERO);
-        // The password has been changed, or the account created: the same bytes are now right.
+        for n in 0..6 {
+            guess(&permit, "alice", n, now);
+        }
+        // The password has been changed, or the account created: the same bytes are now right. It is looked at at
+        // once, behind a queue it did not join.
         let repeat = permit.attempt("alice", b"was-wrong", now);
-        assert!(repeat.wait <= bounds().max_delay);
+        assert_eq!(repeat.wait, Duration::ZERO);
         permit.succeeded(&repeat);
         assert_eq!(pair_failures(&guard, "192.0.2.1", "alice"), 0);
         // It is not remembered as wrong any more: failing with it again is a failure like any.
@@ -854,7 +884,16 @@ mod tests {
         let permit = guard.connect(ip("192.0.2.1"), now).unwrap();
         let attempt = permit.attempt("alice", b"hunter2", now);
         let secret = guard.secret_key(b"hunter2");
+        let name = guard.name_key("alice");
         let shown = format!("{guard:?} {permit:?} {attempt:?} {:?}", guard.table());
+        // What was typed as a name is not shown either, as a hash or in any form, by the guard or the permit.
+        let outer = format!("{guard:?} {permit:?} {attempt:?}");
+        for digits in [name.to_string(), format!("{name:x}"), format!("{name:X}")] {
+            assert!(!outer.contains(&digits), "{outer}");
+        }
+        assert!(!outer.contains("alice"), "{outer}");
+        // The ring is there, and says only how many.
+        assert!(shown.contains("Recent { len: 1, .. }"), "{shown}");
         assert!(!shown.contains(&secret.to_string()), "{shown}");
         assert!(!shown.contains(&format!("{secret:x}")), "{shown}");
         assert!(!shown.contains(&format!("{secret:X}")), "{shown}");

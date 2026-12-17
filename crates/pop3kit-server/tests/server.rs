@@ -660,7 +660,7 @@ fn a_repeated_wrong_password_is_not_slowed_and_different_ones_are() {
     let scratch = Scratch::new();
     let server = Running::start(
         &scratch,
-        "auth-failures 10\nauth-failures-per-window 1\nallow-cleartext-auth on\n",
+        "auth-failures 100\nauth-failures-per-window 1\nallow-cleartext-auth on\n",
     );
     let mut raw = Raw::connect(server.stls);
     raw.line();
@@ -683,6 +683,13 @@ fn a_repeated_wrong_password_is_not_slowed_and_different_ones_are() {
         wrong(&mut raw, "bob@example.org", &format!("guess{n}"));
     }
     assert!(start.elapsed() >= Duration::from_millis(2500));
+    // The queue of that account is now seconds long, and a repeat of one of its wrong passwords does not join it:
+    // it is not a new guess, and waits for nothing.
+    let start = Instant::now();
+    for _ in 0..3 {
+        wrong(&mut raw, "bob@example.org", "guess0");
+    }
+    assert!(start.elapsed() < Duration::from_millis(1000));
     // The mistyping user is let in at once with the right password, the failures having been one.
     let mut again = Raw::connect(server.stls);
     again.line();
@@ -727,6 +734,8 @@ fn trusted_networks_are_not_slowed_and_the_setting_is_read_strictly() {
         "trusted-networks nowhere",
         "trusted-networks 10.0.0.0/33",
         "trusted-networks 10.0.0.1/8",
+        "trusted-networks 10.0.0.0/+8",
+        "trusted-networks ::ffff:10.0.0.0/95",
         "trusted-networks 0.0.0.0/0",
         "trusted-networks ::/0",
         "trusted-networks 10.0.0.0/8 junk",

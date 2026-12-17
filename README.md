@@ -124,10 +124,12 @@ A relative path is taken from the directory the server is started in.
   Memory is bounded by the window and 50000 remembered (address, account) pairs of fixed size. A connection is closed
   after `auth-failures` failures.
 - Typing the same wrong password again is not guessing: among the last 10 wrong passwords of an account from an
-  address, a repeat does not count, so a mail client that retries its mistyped password is not slowed further. Each is
+  address, a repeat is not a new guess: it waits not at all, even behind a queue, and does not count, so a mail client
+  that retries its mistyped password is not slowed further. Each is
   remembered only as a 64-bit hash keyed with a random key of the process, never logged or printed. Safe Rust cannot
   wipe memory, so the hashes stay in it until overwritten, and a right password clears the pair.
-- `trusted-networks` (CIDRs, IPv4 and IPv6, separated by spaces or commas; empty by default) are never delayed or
+- `trusted-networks` (CIDRs, IPv4 and IPv6, separated by spaces or commas, at most 64; empty by default; bits past the
+  prefix must be zero and a prefix of 0 is refused) are never delayed or
   counted by those rules, for a webmail or proxy you control; their connections stay limited. **Behind a reverse proxy,
   a Docker port forward or `ssh -R` every client appears as the proxy**: listing the proxy trusts every client behind
   it, and not listing it makes all of its users one address that slows together. Neither is right where clients are
