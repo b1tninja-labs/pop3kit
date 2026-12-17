@@ -39,6 +39,11 @@ RFC 8314 §3 and §3.1, RFC 2595 §4. Taken from them: the lock at sign-in and r
 server that offers `UTF8`. RFC 1939 §11 assumes messages of the Internet text format, so sending 8-bit content from a
 server without `UTF8` rests on no rule of these documents (ROADMAP D5).
 
+Read 2026-12-16 for the failed-sign-in policy: RFC 9051 §11.7 (no errata on the section). POP3 has no text of its own
+on failed logins; the IMAP document says a server "SHOULD have mechanisms in place to limit or delay failed
+AUTHENTICATE/LOGIN attempts" (¶6), which the host takes by analogy: a delay, never a refusal, since a limit that turns
+the right password away can be used to lock a user out (NIST SP 800-63B-4 §3.2.2, not an RFC).
+
 ## Status of USER/PASS and APOP
 
 - **USER and PASS** are optional commands of the current Internet Standard (RFC 1939 §7) and have a capability

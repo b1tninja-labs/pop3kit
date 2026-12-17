@@ -106,15 +106,32 @@ window 3600
 max-messages 20000
 utf8 off
 allow-cleartext-auth off
+
+# Not set by default. Networks whose failed sign-ins are never slowed or counted, for a webmail or
+# proxy you control; see below.
+# trusted-networks 10.0.0.0/8, 2001:db8::/32
 ```
 
 A relative path is taken from the directory the server is started in.
 
 - Failed sign-ins slow, and refuse nothing: after `auth-failures-per-window` failures of one account from one address,
-  that account's attempts from there wait 1 s, 2 s, 4 s ... up to 30 s each, and ten times as many across accounts
-  slow every attempt from the address (an IPv6 /64 counts as one). A correct password waits like a wrong one, so
-  nobody behind a shared address is locked out by another's guesses, and the delay is bounded by the window, 50000
-  remembered (address, account) pairs and the 30 s cap. A connection is closed after `auth-failures` failures.
+  that account's attempts from there wait 1 s, 2 s, 4 s ... up to 15 s each (or half the `login-timeout`, if less),
+  and ten times as many across accounts slow every attempt from the address (an IPv6 /64 counts as one). A correct
+  password waits like a wrong one and is then checked, however many have failed, so nobody behind a shared address is
+  locked out by another's guesses (a limit that turns the right password away can be turned against its user, NIST
+  SP 800-63B-4 section 3.2.2). The wait is not counted in the login time. The connections that can be waiting for one
+  account at one address are no more than `max-per-peer`; those past the spacing are released together at the cap.
+  Memory is bounded by the window and 50000 remembered (address, account) pairs of fixed size. A connection is closed
+  after `auth-failures` failures.
+- Typing the same wrong password again is not guessing: among the last 10 wrong passwords of an account from an
+  address, a repeat does not count, so a mail client that retries its mistyped password is not slowed further. Each is
+  remembered only as a 64-bit hash keyed with a random key of the process, never logged or printed. Safe Rust cannot
+  wipe memory, so the hashes stay in it until overwritten, and a right password clears the pair.
+- `trusted-networks` (CIDRs, IPv4 and IPv6, separated by spaces or commas; empty by default) are never delayed or
+  counted by those rules, for a webmail or proxy you control; their connections stay limited. **Behind a reverse proxy,
+  a Docker port forward or `ssh -R` every client appears as the proxy**: listing the proxy trusts every client behind
+  it, and not listing it makes all of its users one address that slows together. Neither is right where clients are
+  not the proxy's own; the server cannot see through it.
 - `allow-cleartext-auth on` takes the address of the socket peer for the client's. Behind a reverse proxy, a Docker
   port forward, `ssh -R` or a sidecar on the same host every client looks like loopback, so passwords would be
   accepted in clear text from anywhere that proxy serves; leave it `off` there. A client that stops reading is
