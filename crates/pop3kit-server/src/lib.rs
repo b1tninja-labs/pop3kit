@@ -16,6 +16,6 @@ mod message;
 mod session;
 pub mod tls;
 
-pub use config::{ConfigError, MAX_SETTINGS, Settings};
+pub use config::{ConfigError, MAX_SETTINGS, Network, Settings};
 pub use host::{Host, StartError, StopHandle};
 pub use message::MAX_LINE;

@@ -574,7 +574,8 @@ fn failed_sign_ins_slow_an_account_and_close_a_connection_but_refuse_nobody() {
 
     let mut raw = Raw::connect(server.stls);
     raw.line();
-    assert!(user(&mut raw, ALICE, "wrong").starts_with("-ERR [AUTH]"));
+    // Another wrong password: the same one again would be a repeat, which is not counted.
+    assert!(user(&mut raw, ALICE, "wrong-again").starts_with("-ERR [AUTH]"));
     // Now alice is made to wait, and the right password is looked at all the same.
     let start = Instant::now();
     assert!(user(&mut raw, ALICE, PASSWORD).starts_with("+OK"));
@@ -595,54 +596,153 @@ fn a_correct_password_is_not_lost_to_the_login_timeout_for_a_throttle() {
     let mut raw = Raw::connect(server.stls);
     raw.line();
     let start = Instant::now();
-    for _ in 0..4 {
+    for n in 0..4 {
         assert!(raw.say(&format!("USER {ALICE}")).starts_with("+OK"));
-        assert!(raw.say("PASS wrong").starts_with("-ERR [AUTH]"));
+        // Each is another guess: the same one over again would not be slowed.
+        assert!(
+            raw.say(&format!("PASS wrong{n}"))
+                .starts_with("-ERR [AUTH]")
+        );
     }
     assert!(raw.say(&format!("USER {ALICE}")).starts_with("+OK"));
     assert!(raw.say(&format!("PASS {PASSWORD}")).starts_with("+OK"));
     assert!(start.elapsed() > Duration::from_secs(4));
 }
 
-/// Many connections guessing at one account from one address are not released together: those whose turn is within the
-/// greatest wait are queued, and the rest are answered, after it, without their password being looked at.
+/// Many connections guessing at one account from one address are queued behind each other, not turned away: every
+/// guess is answered by looking at the password, and the right one is accepted after the wait, which is within the
+/// cap.
 #[test]
-fn guesses_at_one_account_from_many_connections_are_queued_and_the_rest_turned_away() {
+fn many_connections_guessing_one_account_are_never_turned_away() {
     let scratch = Scratch::new();
     let identity = Arc::new(Counted(scratch.users(), AtomicUsize::new(0)));
+    // The greatest wait is half the login timeout, 2 s.
     let settings = scratch.settings(
         "login-timeout 4\nauth-failures 5\nauth-failures-per-window 1\nallow-cleartext-auth on\n",
     );
     let server = Running::with(settings, identity.clone(), Arc::new(scratch.store()));
-    let mut all: Vec<Raw> = (0..4)
+    let mut all: Vec<Raw> = (0..6)
         .map(|_| {
             let mut raw = Raw::connect(server.stls);
             raw.line();
             raw
         })
         .collect();
-    // All at once, before any wait is over. Turns of 0, 0 and 1 s are within the greatest wait, a fourth is not.
-    for raw in &mut all {
-        raw.send(format!("USER {ALICE}\r\nPASS wrong\r\n").as_bytes());
+    // All at once, before any wait is over: the spacing of the sixth is long past the cap.
+    for (n, raw) in all.iter_mut().enumerate() {
+        raw.send(format!("USER {ALICE}\r\nPASS wrong{n}\r\n").as_bytes());
     }
-    let mut turned_away = 0;
     for raw in &mut all {
         assert!(raw.line().starts_with("+OK"));
         let answer = raw.line();
-        if answer.starts_with("-ERR [SYS/TEMP]") {
-            turned_away += 1;
-        } else {
-            assert!(answer.starts_with("-ERR [AUTH]"), "{answer}");
-        }
+        assert!(answer.starts_with("-ERR [AUTH]"), "{answer}");
     }
-    assert_eq!(turned_away, 1);
-    // The password of the one turned away was not looked at.
-    assert_eq!(identity.1.load(Ordering::SeqCst), 3);
-    // Another account at the address is not in that queue.
+    // Every password was looked at.
+    assert_eq!(identity.1.load(Ordering::SeqCst), 6);
+    // The right one, from a connection of its own, is looked at after a wait within the cap and is accepted.
+    let mut right = Raw::connect(server.stls);
+    right.line();
+    let start = Instant::now();
+    assert!(right.say(&format!("USER {ALICE}")).starts_with("+OK"));
+    assert!(right.say(&format!("PASS {PASSWORD}")).starts_with("+OK"));
+    assert!(start.elapsed() < Duration::from_secs(2) + Duration::from_secs(3));
+    // Another account at the address is not held to that queue.
     let mut bob = Raw::connect(server.stls);
     bob.line();
     assert!(bob.say("USER bob@example.org").starts_with("+OK"));
     assert!(bob.say(&format!("PASS {PASSWORD}")).starts_with("+OK"));
+}
+
+/// A wrong password typed again is not a new guess: it is not slowed, and does not slow the next, while different
+/// wrong passwords are.
+#[test]
+fn a_repeated_wrong_password_is_not_slowed_and_different_ones_are() {
+    let scratch = Scratch::new();
+    let server = Running::start(
+        &scratch,
+        "auth-failures 10\nauth-failures-per-window 1\nallow-cleartext-auth on\n",
+    );
+    let mut raw = Raw::connect(server.stls);
+    raw.line();
+    let wrong = |raw: &mut Raw, name: &str, password: &str| {
+        assert!(raw.say(&format!("USER {name}")).starts_with("+OK"));
+        assert!(
+            raw.say(&format!("PASS {password}"))
+                .starts_with("-ERR [AUTH]")
+        );
+    };
+    let start = Instant::now();
+    for _ in 0..5 {
+        wrong(&mut raw, ALICE, "mistyped");
+    }
+    // Counted, five would have waited 0, 0, 1, 2 and 4 s: the bound is generous for a slow machine.
+    assert!(start.elapsed() < Duration::from_millis(2500));
+    // Different passwords at the same limit: 0, 0, 1 and 2 seconds.
+    let start = Instant::now();
+    for n in 0..4 {
+        wrong(&mut raw, "bob@example.org", &format!("guess{n}"));
+    }
+    assert!(start.elapsed() >= Duration::from_millis(2500));
+    // The mistyping user is let in at once with the right password, the failures having been one.
+    let mut again = Raw::connect(server.stls);
+    again.line();
+    let start = Instant::now();
+    assert!(again.say(&format!("USER {ALICE}")).starts_with("+OK"));
+    assert!(again.say(&format!("PASS {PASSWORD}")).starts_with("+OK"));
+    assert!(start.elapsed() < Duration::from_millis(2500));
+}
+
+/// A trusted network is never slowed, and the setting is read strictly.
+#[test]
+fn trusted_networks_are_not_slowed_and_the_setting_is_read_strictly() {
+    let scratch = Scratch::new();
+    let server = Running::start(
+        &scratch,
+        "auth-failures 10\nauth-failures-per-window 1\nallow-cleartext-auth on\n\
+         trusted-networks 10.0.0.0/8, 127.0.0.0/8 ::1\n",
+    );
+    let mut raw = Raw::connect(server.stls);
+    raw.line();
+    let start = Instant::now();
+    for n in 0..8 {
+        assert!(raw.say(&format!("USER {ALICE}")).starts_with("+OK"));
+        assert!(
+            raw.say(&format!("PASS guess{n}"))
+                .starts_with("-ERR [AUTH]")
+        );
+    }
+    assert!(raw.say(&format!("USER {ALICE}")).starts_with("+OK"));
+    assert!(raw.say(&format!("PASS {PASSWORD}")).starts_with("+OK"));
+    // Slowed, the nine would have waited 0, 0, 1, 2, 4, 8 ... s: the bound is generous for a slow machine.
+    assert!(start.elapsed() < Duration::from_secs(6));
+
+    let base = "tls-certificate c\ntls-key k\nusers u\nstore s\nstate t\n";
+    let settings = Settings::parse(&format!(
+        "{base}trusted-networks 10.0.0.0/8 2001:db8::/32,::1\n"
+    ))
+    .unwrap();
+    assert_eq!(settings.trusted_networks.len(), 3);
+    assert_eq!(Settings::parse(base).unwrap().trusted_networks.len(), 0);
+    for bad in [
+        "trusted-networks nowhere",
+        "trusted-networks 10.0.0.0/33",
+        "trusted-networks 10.0.0.1/8",
+        "trusted-networks 0.0.0.0/0",
+        "trusted-networks ::/0",
+        "trusted-networks 10.0.0.0/8 junk",
+        "trusted-networks 2001:db8::/129",
+        "trusted-networks ,",
+    ] {
+        let error = Settings::parse(&format!("{base}{bad}\n")).unwrap_err();
+        assert_eq!(error.line, 6, "{bad}: {error}");
+        assert!(!error.to_string().contains("nowhere") && !error.to_string().contains("junk"));
+    }
+    assert!(
+        Settings::parse(&format!(
+            "{base}trusted-networks 10.0.0.0/8\ntrusted-networks ::1\n"
+        ))
+        .is_err()
+    );
 }
 
 #[test]

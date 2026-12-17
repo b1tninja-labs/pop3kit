@@ -337,29 +337,15 @@ impl Connection<'_> {
     }
 
     fn sign_in(&mut self, name: &str, password: &[u8], authzid: Option<&str>) -> Next {
-        // Nobody is refused for the failures of others; an address that fails often is made to wait. The wait is
-        // not taken out of the time to sign in, so that a correct password is not lost to the login timeout for
-        // the throttle's sake. What that adds up to is bounded: each wait is at most the guard's bound, and a
-        // connection that keeps failing is closed after `auth_failures`.
-        let attempt = self.permit.attempt(name, Instant::now());
+        // Nobody is refused for the failures of others, or for their own: an address that fails often is made to
+        // wait, and then the password is looked at. The wait is not taken out of the time to sign in, so that a
+        // correct password is not lost to the login timeout for the throttle's sake. What that adds up to is
+        // bounded: each wait is at most the guard's bound, and a connection that keeps failing is closed after
+        // `auth_failures`.
+        let attempt = self.permit.attempt(name, password, Instant::now());
         self.waited += attempt.wait;
         if !self.pause(attempt.wait) {
             return Next::Close;
-        }
-        if attempt.full {
-            // Too many are waiting to try this account from this address. The password is not looked at, and the
-            // attempt is a failure of the connection like the others, so that it cannot be repeated forever.
-            log::limited(
-                log::Kind::SignInRefused,
-                format_args!("sign-in turned away from {}", self.peer.ip()),
-            );
-            self.failures += 1;
-            let next = self.refuse("[SYS/TEMP] too many attempts, try again later");
-            return if self.failures >= self.shared.settings.auth_failures {
-                Next::Close
-            } else {
-                next
-            };
         }
         let account = match self.shared.identity.check_password(name, password) {
             // Acting as anyone but oneself is refused.
@@ -382,7 +368,7 @@ impl Connection<'_> {
                 };
             }
             Verdict::Unavailable => {
-                self.permit.succeeded(&attempt);
+                self.permit.unchecked(&attempt);
                 return self.refuse("[SYS/TEMP] cannot check now, try again later");
             }
         };

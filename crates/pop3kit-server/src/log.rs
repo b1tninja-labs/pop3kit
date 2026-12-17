@@ -20,7 +20,7 @@ const INTERVAL: Duration = Duration::from_secs(10);
 /// What a line is about. Lines of one kind share a limit; the kinds do not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
-    /// A sign-in was refused or turned away.
+    /// A sign-in was refused.
     SignInRefused,
     /// A sign-in succeeded.
     SignedIn,
