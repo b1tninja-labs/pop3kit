@@ -347,7 +347,10 @@ impl Connection<'_> {
                 account
             }
             Verdict::Accepted(_) | Verdict::Refused => {
-                log::limited(format_args!("sign-in refused from {}", self.peer.ip()));
+                log::limited(
+                    log::Kind::SignInRefused,
+                    format_args!("sign-in refused from {}", self.peer.ip()),
+                );
                 self.failures += 1;
                 let next = self.refuse("[AUTH] invalid user name or password");
                 return if self.failures >= self.shared.settings.auth_failures {
@@ -376,7 +379,10 @@ impl Connection<'_> {
             Ok(opened) => opened,
             Err(StoreError::Locked) => return self.refuse("[IN-USE] maildrop already locked"),
             Err(e) => {
-                log::limited(format_args!("cannot open the maildrop of {account}: {e}"));
+                log::limited(
+                    log::Kind::Maildrop,
+                    format_args!("cannot open the maildrop of {account}: {e}"),
+                );
                 return self.refuse(if e == StoreError::CorruptState {
                     "[SYS/PERM] cannot open the maildrop"
                 } else {
@@ -397,7 +403,10 @@ impl Connection<'_> {
         if self.server.accept_with(messages).is_err() {
             return Next::Close;
         }
-        log::line(format_args!("{account} signed in from {}", self.peer.ip()));
+        log::limited(
+            log::Kind::SignedIn,
+            format_args!("{account} signed in from {}", self.peer.ip()),
+        );
         self.held = Some(Held { account, lock, ids });
         self.signed_in = true;
         Next::Continue
@@ -426,7 +435,10 @@ impl Connection<'_> {
             Ok(Content::Text { .. }) => None,
             Err(StoreError::NoSuchMessage) => Some("no such message"),
             Err(e) => {
-                log::limited(format_args!("cannot read a message of {account}: {e}"));
+                log::limited(
+                    log::Kind::Read,
+                    format_args!("cannot read a message of {account}: {e}"),
+                );
                 Some("[SYS/TEMP] cannot read the message")
             }
         };
@@ -483,10 +495,10 @@ impl Connection<'_> {
         match held.lock.remove_many(&ids) {
             Ok(()) | Err(StoreError::NoSuchMessage) => {}
             Err(e) => {
-                log::limited(format_args!(
-                    "cannot remove a message of {}: {e}",
-                    held.account
-                ));
+                log::limited(
+                    log::Kind::Remove,
+                    format_args!("cannot remove a message of {}: {e}", held.account),
+                );
                 all = false;
             }
         }
