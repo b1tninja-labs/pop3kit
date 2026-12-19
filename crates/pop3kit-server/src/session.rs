@@ -272,7 +272,7 @@ impl Connection<'_> {
             }
             | Request::AuthResponse(response) => self.plain(response.expose()),
             Request::Message { number, top } => {
-                self.send_message(number, top.is_some())?;
+                self.send_message(number, top)?;
                 Next::Continue
             }
             Request::StartTls => {
@@ -422,7 +422,7 @@ impl Connection<'_> {
 
     /// Stream message `number`. An error ends the connection with the answer unfinished, so that the client cannot
     /// take part of a message for the whole.
-    fn send_message(&mut self, number: u32, top: bool) -> io::Result<()> {
+    fn send_message(&mut self, number: u32, top: Option<u32>) -> io::Result<()> {
         let wrong = || io::Error::other("the protocol asked for a message that is not there");
         let held = self.held.as_ref().ok_or_else(wrong)?;
         let id = *(number as usize)
@@ -431,10 +431,14 @@ impl Connection<'_> {
             .ok_or_else(wrong)?;
         let account = held.account.clone();
         let store = &self.shared.store;
-        // Read once to see that it can be sent, and once to send it. A delivered message is never changed.
-        let found = store
-            .open(&account, id)
-            .and_then(|reader| Ok(message::inspect(reader)?));
+        // Read once to see that it can be sent, and once to send it. A delivered message is never changed. `TOP` reads
+        // no more than what it sends (and one read of the store beyond), however large the message.
+        let found = store.open(&account, id).and_then(|reader| {
+            Ok(match top {
+                Some(lines) => message::inspect_top(reader, lines)?,
+                None => message::inspect(reader)?,
+            })
+        });
         let refusal = match found {
             Ok(Content::Unsendable) => Some("[SYS/PERM] message cannot be sent over POP3"),
             Ok(Content::Text { ascii, .. }) if !ascii && !self.server.sends_non_ascii() => {
@@ -450,8 +454,17 @@ impl Connection<'_> {
                 Some("[SYS/TEMP] cannot read the message")
             }
         };
+        // What the look found is what is sent: `TOP` takes no more octets than that from the store, and the reader
+        // is dropped when the answer is done, so a connection holds one message at a time and one line of it.
+        let sent = match found {
+            Ok(Content::Text { octets, .. }) if top.is_some() => octets,
+            _ => u64::MAX,
+        };
         let reader = match refusal {
-            None => store.open(&account, id).ok(),
+            None => store
+                .open(&account, id)
+                .ok()
+                .map(|r| Box::new(r.take(sent)) as Box<dyn Read + Send>),
             Some(_) => None,
         };
         let Some(reader) = reader else {
@@ -460,7 +473,14 @@ impl Connection<'_> {
                 .message_unavailable(refusal.unwrap_or("no such message"))
                 .map_err(io::Error::other);
         };
-        let mut reader = BufReader::with_capacity(BATCH, reader);
+        let mut reader = BufReader::with_capacity(
+            if top.is_some() {
+                message::TOP_READ
+            } else {
+                BATCH
+            },
+            reader,
+        );
         let mut line = Vec::new();
         let mut batch = Vec::new();
         while message::next_line(&mut reader, &mut line)? {
@@ -473,7 +493,7 @@ impl Connection<'_> {
                 self.send(&batch)?;
                 batch.clear();
             }
-            if top && !more {
+            if top.is_some() && !more {
                 break;
             }
         }

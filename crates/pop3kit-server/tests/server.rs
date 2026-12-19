@@ -1010,6 +1010,158 @@ fn a_large_message_is_read_as_it_is_sent() {
     assert_eq!(&rest[large.len()..], b".\r\n");
 }
 
+/// The lines of a multi-line answer as sent, up to the line that is only a dot, which is included.
+fn multiline(raw: &mut Raw) -> String {
+    let mut all = String::new();
+    loop {
+        let line = raw.line();
+        assert!(!line.is_empty(), "the connection ended: {all:?}");
+        all.push_str(&line);
+        if line == ".\r\n" {
+            return all;
+        }
+    }
+}
+
+/// `TOP` of `message` with `lines`: the whole answer, or the `-ERR` line.
+fn top(raw: &mut Raw, lines: u32) -> String {
+    let first = raw.say(&format!("TOP 1 {lines}"));
+    if !first.starts_with("+OK") {
+        return first;
+    }
+    multiline(raw)
+}
+
+/// A message and what `TOP 1 n` answers for each `n`.
+type Case<'a> = (&'a [u8], &'a [(u32, &'a str)]);
+
+/// Each case is a message and what `TOP 1 n` must answer for it, byte for byte, dot-stuffed.
+#[test]
+fn top_is_cut_and_stuffed_exactly() {
+    let refused = "-ERR [SYS/PERM] message cannot be sent over POP3\r\n";
+    let cases: [Case; 6] = [
+        // A body line that is only a dot, one that starts with one, and a longer body than is asked for.
+        (
+            b"S: x\r\n\r\n.\r\n..\r\n.a\r\nlast\r\n",
+            &[
+                (0, "S: x\r\n\r\n.\r\n"),
+                (1, "S: x\r\n\r\n..\r\n.\r\n"),
+                (2, "S: x\r\n\r\n..\r\n...\r\n.\r\n"),
+                (3, "S: x\r\n\r\n..\r\n...\r\n..a\r\n.\r\n"),
+                (4, "S: x\r\n\r\n..\r\n...\r\n..a\r\nlast\r\n.\r\n"),
+                (400, "S: x\r\n\r\n..\r\n...\r\n..a\r\nlast\r\n.\r\n"),
+                (u32::MAX, "S: x\r\n\r\n..\r\n...\r\n..a\r\nlast\r\n.\r\n"),
+            ],
+        ),
+        // A header line that is only a dot is stuffed too.
+        (b".\r\n\r\nb\r\n", &[(0, "..\r\n\r\n.\r\n")]),
+        // No final CRLF: what is cut before it is sent, and what reaches it is not sent.
+        (
+            b"S: x\r\n\r\na\r\nb",
+            &[(0, "S: x\r\n\r\n.\r\n"), (1, "S: x\r\n\r\na\r\n.\r\n")],
+        ),
+        (b"S: x\r\n\r\na\r\nb", &[(2, refused), (50, refused)]),
+        // A bare LF in the body, and in the header.
+        (
+            b"S: x\r\n\r\na\r\nb\nc\r\n",
+            &[(1, "S: x\r\n\r\na\r\n.\r\n"), (2, refused)],
+        ),
+        (b"S: x\nT: y\r\n\r\na\r\n", &[(0, refused), (1, refused)]),
+    ];
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, "allow-cleartext-auth on\n");
+    for (n, (message, answers)) in cases.iter().enumerate() {
+        fs::remove_dir_all(scratch.mailbox()).ok();
+        scratch.deliver(n as u64 + 1, message);
+        let mut raw = Raw::connect(server.stls);
+        raw.sign_in();
+        for (lines, answer) in *answers {
+            assert_eq!(top(&mut raw, *lines), *answer, "{message:?} TOP 1 {lines}");
+        }
+        assert!(raw.say("QUIT").starts_with("+OK"));
+        raw.rest();
+    }
+}
+
+/// A header-only message, with no blank line, is all header: `TOP` sends it whole, and an empty one sends nothing.
+#[test]
+fn top_of_a_message_with_no_blank_line_is_all_header() {
+    let scratch = Scratch::new();
+    scratch.deliver(1, b"A: b\r\nC: d\r\n");
+    scratch.deliver(2, b"");
+    let server = Running::start(&scratch, "allow-cleartext-auth on\n");
+    let mut raw = Raw::connect(server.stls);
+    raw.sign_in();
+    assert_eq!(top(&mut raw, 5), "A: b\r\nC: d\r\n.\r\n");
+    raw.send(b"TOP 2 5\r\n");
+    assert!(raw.line().starts_with("+OK"));
+    assert_eq!(multiline(&mut raw), ".\r\n");
+}
+
+/// `TOP` takes from the store what it sends and no more, however large the message and however it is asked.
+#[test]
+fn top_reads_from_the_store_only_what_it_sends() {
+    let scratch = Scratch::new();
+    let header = b"Subject: big\r\nFrom: a@example.org\r\n\r\n";
+    let line = [&[b'x'; 998][..], b"\r\n"].concat();
+    let mut large = header.to_vec();
+    large.extend(line.repeat(4 * 1024));
+    assert!(large.len() > 4_000_000);
+    scratch.deliver(1, &large);
+    let read = Arc::new(AtomicUsize::new(0));
+    let store = Arc::new(Metered(scratch.store(), Arc::clone(&read)));
+    let settings = scratch.settings("allow-cleartext-auth on\n");
+    let server = Running::with(settings, scratch.users(), store);
+    let mut raw = Raw::connect(server.stls);
+    raw.sign_in();
+    // The message is looked through to the end of what is to be sent, in reads of 8 KiB, and then sent.
+    let spent = |raw: &mut Raw, command: &str, answer: &[u8], bound: usize| {
+        let before = read.load(Ordering::SeqCst);
+        assert!(raw.say(command).starts_with("+OK"));
+        let got = multiline(raw);
+        assert_eq!(got.as_bytes(), answer);
+        let used = read.load(Ordering::SeqCst) - before;
+        assert!(
+            used <= bound,
+            "{command}: {used} octets read, at most {bound}"
+        );
+        used
+    };
+    let hdr = |extra: &[u8]| [header, extra, b".\r\n"].concat();
+    let slack = 8 * 1024;
+    let zero = spent(&mut raw, "TOP 1 0", &hdr(b""), 2 * header.len() + slack);
+    assert!(zero >= header.len(), "{zero}");
+    spent(
+        &mut raw,
+        "TOP 1 1",
+        &hdr(&line),
+        2 * (header.len() + line.len()) + slack,
+    );
+    let ten = line.repeat(10);
+    spent(
+        &mut raw,
+        "TOP 1 10",
+        &hdr(&ten),
+        2 * (header.len() + ten.len()) + slack,
+    );
+    // Fifty of them in one write: still the cost of fifty small ones.
+    let before = read.load(Ordering::SeqCst);
+    raw.send("TOP 1 0\r\n".repeat(50).as_bytes());
+    for _ in 0..50 {
+        assert!(raw.line().starts_with("+OK"));
+        assert_eq!(multiline(&mut raw).as_bytes(), hdr(b""));
+    }
+    let used = read.load(Ordering::SeqCst) - before;
+    assert!(used <= 50 * (2 * header.len() + slack), "{used}");
+    assert!(used < large.len() / 4, "{used}");
+    // RETR is not changed: all of it, once to look and once to send.
+    let before = read.load(Ordering::SeqCst);
+    assert!(raw.say("RETR 1").starts_with("+OK"));
+    let mut everything = vec![0; large.len() + 3];
+    raw.0.read_exact(&mut everything).unwrap();
+    assert!(read.load(Ordering::SeqCst) - before >= large.len());
+}
+
 /// Pipeline `CAPA` and read nothing, until the server can take no more.
 fn flood_without_reading(raw: &mut Raw) {
     let stream = raw.0.get_mut();
